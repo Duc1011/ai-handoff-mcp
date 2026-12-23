@@ -1,0 +1,3772 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Handoff MCP</title>
+<style>
+  :root {
+    --bg: #080c13;
+    --bg-elev: #0d131f;
+    --surface: #121a28;
+    --surface-2: #182234;
+    --surface-3: #1f2c42;
+    --border: #233046;
+    --border-strong: #31425e;
+    --text: #e9eff9;
+    --text-soft: #c4d0e4;
+    --muted: #8496b2;
+    --accent: #60a5fa;
+    --accent-bg: rgba(59, 130, 246, 0.14);
+    --accent-border: rgba(96, 165, 250, 0.44);
+    --emerald: #34d399;
+    --emerald-bg: rgba(16, 185, 129, 0.14);
+    --emerald-border: rgba(52, 211, 153, 0.38);
+    --amber: #fbbf24;
+    --amber-bg: rgba(245, 158, 11, 0.14);
+    --amber-border: rgba(251, 191, 36, 0.4);
+    --danger: #f87171;
+    --danger-bg: rgba(239, 68, 68, 0.14);
+    --danger-border: rgba(248, 113, 113, 0.42);
+
+    --claude: #f59e0b;
+    --claude-soft: #fcd34d;
+    --claude-bg: rgba(245, 158, 11, 0.12);
+    --claude-border: rgba(245, 158, 11, 0.5);
+    --claude-glow: rgba(245, 158, 11, 0.25);
+
+    --chatgpt: #10b981;
+    --chatgpt-soft: #6ee7b7;
+    --chatgpt-bg: rgba(16, 185, 129, 0.12);
+    --chatgpt-border: rgba(16, 185, 129, 0.5);
+    --chatgpt-glow: rgba(16, 185, 129, 0.25);
+
+    --gemini: #38bdf8;
+    --gemini-soft: #7dd3fc;
+    --gemini-bg: rgba(56, 189, 248, 0.12);
+    --gemini-border: rgba(56, 189, 248, 0.5);
+    --gemini-glow: rgba(56, 189, 248, 0.25);
+
+    --radius: 14px;
+    --radius-sm: 9px;
+    --radius-xs: 7px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", Consolas, "Liberation Mono", Menlo, monospace;
+    --shadow: 0 20px 52px rgba(0, 0, 0, 0.52);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    background:
+      radial-gradient(ellipse 65% 40% at 15% -10%, rgba(245, 158, 11, 0.06), transparent 60%),
+      radial-gradient(ellipse 55% 40% at 50% -15%, rgba(16, 185, 129, 0.06), transparent 60%),
+      radial-gradient(ellipse 65% 40% at 88% -10%, rgba(56, 189, 248, 0.07), transparent 60%),
+      var(--bg);
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #26344d; border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: #36496b; }
+
+  .hidden { display: none !important; }
+
+  /* ── Mandatory Step 1 Gate ───────────────────────────────────────── */
+  .gate-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background:
+      radial-gradient(ellipse 58% 45% at 22% 18%, rgba(245, 158, 11, 0.08), transparent 60%),
+      radial-gradient(ellipse 52% 42% at 78% 82%, rgba(56, 189, 248, 0.09), transparent 60%),
+      rgba(6, 10, 17, 0.96);
+    backdrop-filter: blur(12px);
+  }
+  .gate-card {
+    width: min(500px, 94vw);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 20px;
+    padding: 34px 32px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 16px;
+  }
+  .gate-logo {
+    width: 60px;
+    height: 60px;
+    border-radius: 16px;
+    box-shadow: 0 10px 30px rgba(56, 189, 248, 0.22);
+  }
+  .gate-step-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 99px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    background: var(--accent-bg);
+    border: 1px solid var(--accent-border);
+    color: #93c5fd;
+  }
+  .gate-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .gate-desc {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--text-soft);
+    line-height: 1.6;
+    max-width: 420px;
+  }
+  .gate-desc code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    color: #fde68a;
+  }
+  .btn-gate {
+    width: 100%;
+    padding: 13px 20px;
+    font-size: 14.5px;
+    font-weight: 700;
+    border-radius: 12px;
+    margin-top: 6px;
+  }
+  .gate-error {
+    width: 100%;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: var(--danger-bg);
+    border: 1px solid var(--danger-border);
+    color: #fecaca;
+    font-size: 12.5px;
+    text-align: left;
+  }
+  .gate-foot {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  /* ── Top Bar ──────────────────────────────────────────────────────── */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    min-height: 60px;
+    padding: 8px 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    background: rgba(11, 16, 26, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .brand-logo {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    flex-shrink: 0;
+    display: block;
+    box-shadow: 0 4px 16px rgba(56, 189, 248, 0.18);
+  }
+  .brand-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .brand-name {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }
+  .brand-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.1;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #64748b;
+    flex-shrink: 0;
+  }
+  .status-dot.online {
+    background: var(--emerald);
+    box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.18), 0 0 8px rgba(52, 211, 153, 0.65);
+  }
+  .status-dot.starting {
+    background: var(--amber);
+    box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.22);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  .status-dot.error {
+    background: var(--danger);
+    box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.22);
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.84); }
+  }
+
+  .topbar-center {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    max-width: 580px;
+    min-width: 0;
+  }
+  .project-pill {
+    flex: 1;
+    min-width: 140px;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 11px;
+    border-radius: var(--radius-xs);
+    background: #0a0f18;
+    border: 1px solid var(--border-strong);
+    overflow: hidden;
+  }
+  .project-pill-label {
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .project-pill-path {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .dirty-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    display: inline-block;
+  }
+
+  /* ── Buttons ──────────────────────────────────────────────────────── */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease, opacity 0.14s ease, box-shadow 0.14s ease;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--surface-3);
+    border-color: #465d82;
+  }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: var(--radius-xs); }
+  .btn-xs { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; }
+  .btn-primary {
+    background: linear-gradient(135deg, #2563eb, #0ea5e9);
+    border-color: rgba(125, 211, 252, 0.48);
+    color: #fff;
+    font-weight: 650;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: linear-gradient(135deg, #1d4ed8, #0284c7);
+    border-color: rgba(125, 211, 252, 0.78);
+    box-shadow: 0 6px 20px rgba(14, 165, 233, 0.25);
+  }
+  .btn-claude {
+    background: linear-gradient(135deg, #d97706, #f59e0b);
+    border-color: rgba(252, 211, 77, 0.55);
+    color: #fff;
+    font-weight: 700;
+  }
+  .btn-claude:hover:not(:disabled) {
+    background: linear-gradient(135deg, #b45309, #d97706);
+    box-shadow: 0 6px 22px rgba(245, 158, 11, 0.28);
+  }
+  .btn-chatgpt {
+    background: linear-gradient(135deg, #059669, #10b981);
+    border-color: rgba(110, 231, 183, 0.55);
+    color: #fff;
+    font-weight: 700;
+  }
+  .btn-chatgpt:hover:not(:disabled) {
+    background: linear-gradient(135deg, #047857, #059669);
+    box-shadow: 0 6px 22px rgba(16, 185, 129, 0.28);
+  }
+  .btn-gemini {
+    background: linear-gradient(135deg, #0284c7, #38bdf8);
+    border-color: rgba(125, 211, 252, 0.58);
+    color: #fff;
+    font-weight: 700;
+  }
+  .btn-gemini:hover:not(:disabled) {
+    background: linear-gradient(135deg, #0369a1, #0284c7);
+    box-shadow: 0 6px 22px rgba(56, 189, 248, 0.28);
+  }
+  .btn-success {
+    background: var(--emerald-bg);
+    border-color: var(--emerald-border);
+    color: #a7f3d0;
+  }
+  .btn-success:hover:not(:disabled) { background: rgba(16, 185, 129, 0.25); color: #fff; }
+  .btn-danger {
+    background: var(--danger-bg);
+    border-color: var(--danger-border);
+    color: #fecaca;
+  }
+  .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.26); color: #fff; }
+  .btn-amber {
+    background: var(--amber-bg);
+    border-color: var(--amber-border);
+    color: #fde68a;
+  }
+  .btn-amber:hover:not(:disabled) { background: rgba(245, 158, 11, 0.24); color: #fff; }
+  .btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--surface-2);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* ── Badges ───────────────────────────────────────────────────────── */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-soft);
+    white-space: nowrap;
+  }
+  .badge-ok { background: var(--emerald-bg); border-color: var(--emerald-border); color: var(--emerald); }
+  .badge-warn { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber); }
+  .badge-danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+  .badge-info { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+  .badge-git {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.38);
+    color: #7dd3fc;
+    font-family: var(--font-mono);
+  }
+  .badge-lock { background: rgba(100, 116, 139, 0.16); border-color: rgba(148, 163, 184, 0.35); color: #cbd5e1; }
+
+  .ai-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-weight: 650;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-soft);
+    white-space: nowrap;
+  }
+  .ai-tag.claude { background: var(--claude-bg); border-color: var(--claude-border); color: var(--claude-soft); }
+  .ai-tag.chatgpt, .ai-tag.codex { background: var(--chatgpt-bg); border-color: var(--chatgpt-border); color: var(--chatgpt-soft); }
+  .ai-tag.gemini { background: var(--gemini-bg); border-color: var(--gemini-border); color: var(--gemini-soft); }
+
+  /* ── Workspace Layout ─────────────────────────────────────────────── */
+  .workspace {
+    max-width: 1060px;
+    margin: 0 auto;
+    padding: 18px 22px 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+  }
+
+  .banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    font-size: 12.5px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .banner.warn { background: var(--amber-bg); border-color: var(--amber-border); color: #fde68a; }
+  .banner.error { background: var(--danger-bg); border-color: var(--danger-border); color: #fecaca; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+  .card-hero {
+    border-color: var(--border-strong);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.28);
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .card-title-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .card-title {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .card-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* ── Section 1: Current Shift (Checkpoint & Real Changes) ────────── */
+  .context-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.1fr);
+    gap: 12px;
+  }
+
+  .ctx-pane {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+  .ctx-pane-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--text-soft);
+  }
+
+  .cp-tip {
+    padding: 12px 13px;
+    border-radius: 9px;
+    border: 1px dashed rgba(96, 165, 250, 0.34);
+    background: rgba(59, 130, 246, 0.06);
+    color: var(--text-soft);
+    font-size: 12.2px;
+    line-height: 1.55;
+  }
+  .cp-stack { display: flex; flex-direction: column; gap: 8px; }
+  .cp-head-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .cp-summary {
+    font-size: 12.8px;
+    color: var(--text);
+    line-height: 1.5;
+    word-break: break-word;
+  }
+  .cp-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .cp-chip {
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: var(--emerald-bg);
+    border: 1px solid var(--emerald-border);
+    color: #a7f3d0;
+  }
+  .cp-issues { margin: 0; padding-left: 16px; font-size: 11.8px; color: #fde68a; }
+  .cp-next {
+    padding: 6px 9px;
+    border-radius: 7px;
+    background: var(--accent-bg);
+    border: 1px solid var(--accent-border);
+    font-size: 11.8px;
+    color: #dbeafe;
+  }
+  .cp-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--muted);
+  }
+
+  .file-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 196px;
+    overflow-y: auto;
+  }
+  .file-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 7px;
+    border-radius: 7px;
+    background: rgba(18, 26, 40, 0.72);
+    border: 1px solid rgba(35, 48, 70, 0.7);
+    min-width: 0;
+  }
+  .file-status {
+    min-width: 24px;
+    height: 19px;
+    padding: 0 5px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    flex-shrink: 0;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-soft);
+  }
+  .file-status.st-M { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber); }
+  .file-status.st-A { background: var(--emerald-bg); border-color: var(--emerald-border); color: var(--emerald); }
+  .file-status.st-D { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+  .file-status.st-R { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent); }
+  .file-status.st-Q { background: rgba(148, 163, 184, 0.14); border-color: rgba(148, 163, 184, 0.35); color: #cbd5e1; }
+  .file-status.st-recent {
+    background: var(--accent-bg);
+    border-color: var(--accent-border);
+    color: #93c5fd;
+    font-size: 9.5px;
+  }
+  .file-path {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .file-time {
+    font-size: 10.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .diff-details {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #070b12;
+    overflow: hidden;
+  }
+  .diff-details > summary {
+    padding: 6px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .diff-details > summary::-webkit-details-marker { display: none; }
+  .diff-details[open] > summary {
+    border-bottom: 1px solid var(--border);
+    background: rgba(18, 26, 40, 0.9);
+  }
+  .diff-pre {
+    margin: 0;
+    padding: 9px 11px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    color: #cbd5e1;
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre;
+  }
+  .diff-stat {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    padding: 5px 10px;
+    border-bottom: 1px solid rgba(35, 48, 70, 0.7);
+    white-space: pre-wrap;
+  }
+
+  /* ── Section 2: Next AI Picker & Instruction ──────────────────────── */
+  .ai-select-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .ai-card {
+    position: relative;
+    width: 100%;
+    text-align: left;
+    font-family: inherit;
+    color: var(--text);
+    background: var(--bg-elev);
+    border: 1.5px solid var(--border);
+    border-radius: 13px;
+    padding: 13px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    cursor: pointer;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.1s ease, background 0.16s ease;
+  }
+  .ai-card:hover { transform: translateY(-1px); border-color: var(--border-strong); }
+  .ai-card.claude.selected {
+    background: linear-gradient(155deg, rgba(245, 158, 11, 0.15), var(--bg-elev) 70%);
+    border-color: var(--claude-border);
+    box-shadow: 0 0 0 1px var(--claude-border), 0 10px 26px var(--claude-glow);
+  }
+  .ai-card.chatgpt.selected {
+    background: linear-gradient(155deg, rgba(16, 185, 129, 0.15), var(--bg-elev) 70%);
+    border-color: var(--chatgpt-border);
+    box-shadow: 0 0 0 1px var(--chatgpt-border), 0 10px 26px var(--chatgpt-glow);
+  }
+  .ai-card.gemini.selected {
+    background: linear-gradient(155deg, rgba(56, 189, 248, 0.15), var(--bg-elev) 70%);
+    border-color: var(--gemini-border);
+    box-shadow: 0 0 0 1px var(--gemini-border), 0 10px 26px var(--gemini-glow);
+  }
+
+  .ai-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ai-card-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .ai-dot { width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0; }
+  .ai-dot.claude { background: var(--claude); box-shadow: 0 0 10px rgba(245, 158, 11, 0.72); }
+  .ai-dot.chatgpt { background: var(--chatgpt); box-shadow: 0 0 10px rgba(16, 185, 129, 0.72); }
+  .ai-dot.gemini { background: var(--gemini); box-shadow: 0 0 10px rgba(56, 189, 248, 0.72); }
+  .ai-card-title { font-size: 15px; font-weight: 700; letter-spacing: -0.015em; }
+  .ai-selected-mark {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border-strong);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: transparent;
+    flex-shrink: 0;
+  }
+  .ai-card.claude.selected .ai-selected-mark { background: var(--claude); border-color: var(--claude-soft); color: #111827; }
+  .ai-card.chatgpt.selected .ai-selected-mark { background: var(--chatgpt); border-color: var(--chatgpt-soft); color: #052e16; }
+  .ai-card.gemini.selected .ai-selected-mark { background: var(--gemini); border-color: var(--gemini-soft); color: #082f49; }
+
+  .channel-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .ch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 99px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: rgba(8, 12, 19, 0.65);
+    color: var(--muted);
+  }
+  .ch-pill .mini-dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; }
+  .ch-pill.ok {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(52, 211, 153, 0.36);
+    color: #a7f3d0;
+  }
+  .ch-pill.ok .mini-dot { background: var(--emerald); box-shadow: 0 0 6px rgba(52, 211, 153, 0.8); }
+
+  .instruction-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .instruction-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .instruction-label {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text);
+  }
+  .mode-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .mode-chip {
+    padding: 4px 11px;
+    border-radius: 99px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    color: var(--text-soft);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: all 0.13s ease;
+  }
+  .mode-chip:hover { border-color: var(--border-strong); color: #fff; }
+  .mode-chip.active {
+    background: var(--accent-bg);
+    border-color: var(--accent-border);
+    color: #e0f2fe;
+    font-weight: 650;
+  }
+
+  .instruction-box {
+    width: 100%;
+    min-height: 82px;
+    resize: vertical;
+    background: #090e17;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 10px 12px;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13.5px;
+    line-height: 1.5;
+    outline: none;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .instruction-box:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14);
+  }
+  .instruction-box::placeholder { color: #5f718d; }
+
+  .action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 2px;
+  }
+  .action-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .channel-toggle {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 9px;
+    background: #070b12;
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+  .ch-mode-btn {
+    padding: 5px 11px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.13s ease;
+    white-space: nowrap;
+  }
+  .ch-mode-btn:hover { color: var(--text); }
+  .ch-mode-btn.active {
+    background: var(--accent-bg);
+    border-color: var(--accent-border);
+    color: #dbeafe;
+  }
+  .channel-hint {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .submit-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .btn-switch-main {
+    padding: 11px 22px;
+    font-size: 14px;
+    border-radius: 11px;
+    min-width: 240px;
+  }
+
+  .img-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .img-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px 3px 9px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-soft);
+    max-width: 240px;
+  }
+  .img-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .img-chip-del {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 3px;
+    border-radius: 4px;
+  }
+  .img-chip-del:hover { color: var(--danger); background: var(--danger-bg); }
+
+  /* Live Result Banner */
+  .result-box {
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .result-box.ok { border-color: var(--emerald-border); background: rgba(16, 185, 129, 0.08); }
+  .result-box.info { border-color: var(--accent-border); background: rgba(56, 189, 248, 0.08); }
+  .result-box.warn { border-color: var(--amber-border); background: rgba(245, 158, 11, 0.08); }
+  .result-box.err { border-color: var(--danger-border); background: rgba(239, 68, 68, 0.09); }
+  .result-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .attempt-trail {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .attempt-pill {
+    padding: 2px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .attempt-pill.ok { border-color: var(--emerald-border); color: var(--emerald); }
+  .attempt-pill.fail { border-color: var(--border-strong); color: #cbd5e1; opacity: 0.85; }
+  .cli-live-tail {
+    background: #06090f;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #d1fae5;
+    max-height: 150px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* ── Compact Recent Handoffs ──────────────────────────────────────── */
+  .recent-list { display: flex; flex-direction: column; gap: 7px; }
+  .recent-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    transition: border-color 0.14s ease;
+  }
+  .recent-row:hover { border-color: var(--border-strong); }
+  .recent-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .recent-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .recent-time { font-size: 11px; color: #6b7f9e; white-space: nowrap; flex-shrink: 0; }
+  .recent-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .qsw-btn {
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-soft);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .qsw-btn.claude:hover { background: var(--claude-bg); border-color: var(--claude-border); color: var(--claude-soft); }
+  .qsw-btn.chatgpt:hover { background: var(--chatgpt-bg); border-color: var(--chatgpt-border); color: var(--chatgpt-soft); }
+  .qsw-btn.gemini:hover { background: var(--gemini-bg); border-color: var(--gemini-border); color: var(--gemini-soft); }
+
+  /* ── Slide-Over Drawers ───────────────────────────────────────────── */
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 6, 12, 0.68);
+    backdrop-filter: blur(4px);
+    z-index: 60;
+    display: none;
+    justify-content: flex-end;
+  }
+  .drawer-backdrop.open { display: flex; }
+
+  .drawer {
+    width: min(760px, 95vw);
+    height: 100%;
+    background: var(--bg-elev);
+    border-left: 1px solid var(--border-strong);
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    animation: slideIn 0.18s ease;
+  }
+  @keyframes slideIn {
+    from { transform: translateX(28px); opacity: 0.7; }
+    to { transform: translateX(0); opacity: 1; }
+  }
+
+  .drawer-header {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--surface);
+  }
+  .drawer-title { margin: 0; font-size: 16px; font-weight: 700; }
+  .drawer-sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+
+  .drawer-quick {
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: #0b111c;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .quick-toggles {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .toggle-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+  }
+  .toggle-title { font-size: 12.5px; font-weight: 600; }
+  .toggle-desc { font-size: 11px; color: var(--muted); }
+
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 40px;
+    height: 22px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch-slider {
+    position: absolute;
+    inset: 0;
+    cursor: pointer;
+    background: #27344a;
+    border-radius: 99px;
+    border: 1px solid var(--border-strong);
+    transition: background 0.16s ease;
+  }
+  .switch-slider::before {
+    content: "";
+    position: absolute;
+    width: 16px;
+    height: 16px;
+    left: 2px;
+    top: 2px;
+    border-radius: 50%;
+    background: #cbd5e1;
+    transition: transform 0.16s ease, background 0.16s ease;
+  }
+  .switch input:checked + .switch-slider { background: #2563eb; border-color: #60a5fa; }
+  .switch input:checked + .switch-slider::before { transform: translateX(18px); background: #fff; }
+
+  .drawer-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 8px 18px 0;
+    border-bottom: 1px solid var(--border);
+    background: #0d1420;
+    overflow-x: auto;
+  }
+  .d-tab {
+    padding: 9px 13px;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 9px 9px 0 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .d-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.03); }
+  .d-tab.active {
+    background: var(--bg-elev);
+    border-color: var(--border);
+    color: #fff;
+    margin-bottom: -1px;
+    padding-bottom: 10px;
+  }
+
+  .drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 18px 28px;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: flex; flex-direction: column; gap: 14px; }
+
+  .sub-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 15px;
+  }
+  .sub-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .sub-card-title { margin: 0; font-size: 13.5px; font-weight: 650; }
+
+  .sticky-save-bar {
+    position: sticky;
+    top: -16px;
+    z-index: 8;
+    margin: -16px -18px 2px;
+    padding: 10px 18px;
+    background: rgba(18, 26, 40, 0.96);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border-strong);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  /* Forms */
+  .field { margin-bottom: 11px; }
+  .field:last-child { margin-bottom: 0; }
+  .field-label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-soft);
+    margin-bottom: 4px;
+  }
+  .input, .textarea, .select {
+    width: 100%;
+    background: #090e17;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 7px 10px;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12.5px;
+    outline: none;
+  }
+  .input:focus, .textarea:focus, .select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.18);
+  }
+  .input.mono { font-family: var(--font-mono); font-size: 12px; }
+  .textarea { resize: vertical; min-height: 68px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+
+  .endpoint-block {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    margin-bottom: 9px;
+  }
+  .endpoint-block:last-child { margin-bottom: 0; }
+  .endpoint-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-soft);
+    margin-bottom: 6px;
+  }
+  .endpoint-row { display: flex; align-items: center; gap: 7px; }
+  .mono-box {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    background: #060a10;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 9px;
+    color: #dbeafe;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  details.guide-card {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    margin-bottom: 7px;
+    overflow: hidden;
+  }
+  details.guide-card > summary {
+    padding: 9px 12px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    list-style: none;
+  }
+  details.guide-card > summary::-webkit-details-marker { display: none; }
+  details.guide-card[open] > summary { border-bottom: 1px solid var(--border); background: var(--surface-2); }
+  .guide-body { padding: 10px 12px; font-size: 12px; color: var(--text-soft); }
+  .guide-body ol { margin: 4px 0 8px 18px; padding: 0; }
+  .code-snippet {
+    background: #06090f;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 9px 11px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #d1fae5;
+    overflow-x: auto;
+    white-space: pre;
+    margin-top: 6px;
+  }
+
+  .path-list { display: flex; flex-direction: column; gap: 5px; max-height: 220px; overflow-y: auto; }
+  .path-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 10px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .path-item.locked { border-style: dashed; opacity: 0.92; }
+  .path-item input[type="checkbox"] { width: 15px; height: 15px; accent-color: #3b82f6; flex-shrink: 0; }
+  .path-info { flex: 1; min-width: 0; }
+  .path-main { font-family: var(--font-mono); font-size: 11.5px; word-break: break-all; }
+  .path-sub { font-size: 10.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .inline-add { display: flex; gap: 7px; margin-top: 8px; }
+  .inline-add .input { flex: 1; }
+
+  .pl-step-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 8px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 6px;
+  }
+  .pl-step-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .pl-progress-bar {
+    height: 6px;
+    background: #090e17;
+    border-radius: 99px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    margin: 8px 0;
+  }
+  .pl-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #2563eb, #10b981);
+    transition: width 0.25s ease;
+  }
+  .pl-pcard-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+  .pl-pcard {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    font-size: 12px;
+  }
+  .pl-pcard.running { border-color: var(--accent-border); }
+  .pl-pcard.done { border-color: var(--emerald-border); }
+  .pl-pcard.failed { border-color: var(--danger-border); }
+  .pl-pcard-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+
+  .terminal {
+    background: #06090f;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    max-height: 440px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .log-line { color: var(--text-soft); }
+  .log-line.ok { color: #6ee7b7; }
+  .log-line.warn { color: #fde68a; }
+  .log-line.err { color: #fca5a5; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: #090e17; }
+  table.audit-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  table.audit-table th, table.audit-table td {
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+  }
+  table.audit-table th { background: var(--surface-2); color: var(--muted); font-weight: 600; }
+
+  .empty-state {
+    text-align: center;
+    padding: 16px 12px;
+    color: var(--muted);
+    font-size: 12.2px;
+    border: 1px dashed var(--border);
+    border-radius: 9px;
+    background: rgba(13, 19, 31, 0.45);
+  }
+
+  /* Modal & Toast */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 6, 12, 0.72);
+    backdrop-filter: blur(4px);
+    z-index: 90;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-box {
+    width: min(440px, 94vw);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+  }
+  .modal-title { margin: 0 0 8px; font-size: 15.5px; font-weight: 700; }
+  .modal-body { font-size: 13px; color: var(--text-soft); margin-bottom: 16px; }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
+
+  .toast-wrap {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .toast {
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    background: rgba(18, 26, 40, 0.96);
+    color: var(--text);
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    max-width: 380px;
+  }
+  .toast.ok { border-color: var(--emerald-border); color: #d1fae5; }
+  .toast.warn { border-color: var(--amber-border); color: #fef3c7; }
+  .toast.err { border-color: var(--danger-border); color: #fecaca; }
+
+  .quit-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 15, 0.95);
+    z-index: 120;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 24px;
+  }
+  .quit-overlay.open { display: flex; }
+
+  .stat-mini-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .stat-mini { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; }
+  .stat-mini-label { font-size: 10.5px; color: var(--muted); text-transform: uppercase; font-weight: 600; }
+  .stat-mini-val { font-size: 13.5px; font-weight: 700; margin-top: 2px; display: flex; align-items: center; gap: 6px; }
+  .stat-mini-val.ok { color: var(--emerald); }
+  .stat-mini-val.warn { color: var(--amber); }
+  .stat-mini-val.off { color: var(--muted); }
+
+  .mono-sm { font-family: var(--font-mono); font-size: 11px; }
+  .w-auto { width: auto; }
+  .flex-1 { flex: 1; min-width: 0; }
+  .inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-soft); cursor: pointer; }
+  .spacer-top { margin-top: 8px; }
+  .spacer-top-sm { margin-top: 6px; }
+  .muted-text { color: var(--muted); font-size: 12px; }
+  .err-inline { color: #fca5a5; font-size: 11.5px; }
+  .select-pl-ai { width: 112px; flex-shrink: 0; }
+  .span-full { grid-column: 1 / -1; }
+  .no-margin { margin: 0; }
+
+  @media (max-width: 900px) {
+    .context-grid { grid-template-columns: 1fr; }
+    .ai-select-grid { grid-template-columns: 1fr; }
+    .quick-toggles { grid-template-columns: 1fr; }
+    .topbar { flex-wrap: wrap; padding: 10px 14px; }
+    .topbar-center { order: 3; max-width: none; width: 100%; }
+  }
+  @media (max-width: 640px) {
+    .grid-3, .stat-mini-grid, .pl-pcard-grid { grid-template-columns: 1fr; }
+    .workspace { padding: 14px 12px 32px; }
+    .btn-switch-main { width: 100%; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Mandatory Step 1 Gate -->
+<div id="projectGate" class="gate-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
+  <div class="gate-card">
+    <svg class="gate-logo" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <linearGradient id="gateBgGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#0f172a"/>
+          <stop offset="100%" stop-color="#1e293b"/>
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#gateBgGrad)" stroke="#334155" stroke-width="2.5"/>
+      <line x1="32" y1="18" x2="18" y2="44" stroke="#64748b" stroke-width="3.2" stroke-linecap="round"/>
+      <line x1="32" y1="18" x2="46" y2="44" stroke="#64748b" stroke-width="3.2" stroke-linecap="round"/>
+      <line x1="18" y1="44" x2="46" y2="44" stroke="#64748b" stroke-width="3.2" stroke-linecap="round"/>
+      <circle cx="32" cy="18" r="7.5" fill="#f59e0b"/>
+      <circle cx="32" cy="18" r="3" fill="#fef3c7"/>
+      <circle cx="18" cy="44" r="7.5" fill="#10b981"/>
+      <circle cx="18" cy="44" r="3" fill="#d1fae5"/>
+      <circle cx="46" cy="44" r="7.5" fill="#38bdf8"/>
+      <circle cx="46" cy="44" r="3" fill="#e0f2fe"/>
+    </svg>
+    <span class="gate-step-badge">Bước 1 · Bắt buộc</span>
+    <h1 id="gateTitle" class="gate-title">Chọn thư mục dự án để bắt đầu</h1>
+    <p class="gate-desc">Local MCP sẽ chỉ mở quyền cho đúng thư mục bạn chọn (file nhạy cảm như <code>.env</code>, <code>.ssh</code>, trình duyệt luôn tự động khóa).</p>
+    <div id="gateErrorBox" class="gate-error hidden"></div>
+    <button type="button" id="btnGatePickProject" class="btn btn-primary btn-gate">📁 Chọn thư mục dự án</button>
+    <div class="gate-foot">100% chạy cục bộ trên máy bạn (127.0.0.1) · Không mở cổng ra Internet</div>
+  </div>
+</div>
+
+<!-- Top Bar -->
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-logo" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <linearGradient id="bgGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#0f172a"/>
+          <stop offset="100%" stop-color="#1e293b"/>
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bgGrad)" stroke="#334155" stroke-width="2.5"/>
+      <line x1="32" y1="18" x2="18" y2="44" stroke="#64748b" stroke-width="3.2" stroke-linecap="round"/>
+      <line x1="32" y1="18" x2="46" y2="44" stroke="#64748b" stroke-width="3.2" stroke-linecap="round"/>
+      <line x1="18" y1="44" x2="46" y2="44" stroke="#64748b" stroke-width="3.2" stroke-linecap="round"/>
+      <circle cx="32" cy="18" r="7.5" fill="#f59e0b"/>
+      <circle cx="32" cy="18" r="3" fill="#fef3c7"/>
+      <circle cx="18" cy="44" r="7.5" fill="#10b981"/>
+      <circle cx="18" cy="44" r="3" fill="#d1fae5"/>
+      <circle cx="46" cy="44" r="7.5" fill="#38bdf8"/>
+      <circle cx="46" cy="44" r="3" fill="#e0f2fe"/>
+    </svg>
+    <div class="brand-text">
+      <div class="brand-name">AI Handoff</div>
+      <div class="brand-live">
+        <span id="topStatusDot" class="status-dot"></span>
+        <span id="topStatusText">Đang khởi động...</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="topbar-center">
+    <div class="project-pill" title="Thư mục dự án đang mở">
+      <span class="project-pill-label">Dự án:</span>
+      <span id="topProjectPath" class="project-pill-path">Chưa chọn thư mục</span>
+    </div>
+    <button type="button" id="btnTopChangeProject" class="btn btn-sm">📁 Đổi dự án</button>
+  </div>
+
+  <div class="topbar-right">
+    <button type="button" id="btnOpenAudit" class="btn btn-sm">
+      <span>📜 Audit Log</span>
+      <span id="topAuditBadge" class="badge">0</span>
+    </button>
+    <button type="button" id="btnOpenSettings" class="btn btn-sm">
+      <span>⚙ Cài đặt</span>
+      <span id="topDirtyDot" class="dirty-dot hidden" title="Có thay đổi chưa lưu"></span>
+    </button>
+  </div>
+</header>
+
+<!-- Main Workspace -->
+<main class="workspace">
+  <div id="connLostBanner" class="banner warn hidden">
+    <span>⚠</span>
+    <div><strong>Mất kết nối tạm thời</strong> tới dịch vụ cục bộ. Đang tự động kết nối lại...</div>
+  </div>
+  <div id="lastErrorBanner" class="banner error hidden">
+    <span>⛔</span>
+    <div id="lastErrorText" class="flex-1"></div>
+    <button type="button" id="btnReclaimBanner" class="btn btn-sm">🧹 Dọn cổng &amp; Bật lại</button>
+  </div>
+
+  <!-- Section 1: Current Shift (Checkpoint & Real Changes) -->
+  <section class="card" aria-label="Ca làm việc hiện tại">
+    <div class="card-head">
+      <div class="card-title-group">
+        <h2 class="card-title">Ca làm việc hiện tại</h2>
+        <span id="ctxRepoBadge" class="badge">Đang quét...</span>
+        <span class="card-sub">Checkpoint &amp; thay đổi thật trong dự án</span>
+      </div>
+      <button type="button" id="btnRefreshContext" class="btn btn-sm">🔄 Quét lại</button>
+    </div>
+
+    <div class="context-grid">
+      <div class="ctx-pane">
+        <div class="ctx-pane-head">
+          <span>Checkpoint mới nhất</span>
+          <span id="cpTimeBadge" class="muted-text"></span>
+        </div>
+        <div id="checkpointBody">
+          <div class="cp-tip">
+            💡 Khi AI hiện tại làm xong ca, nhắn nó: <strong>“Lưu checkpoint lại”</strong> qua Local MCP.
+          </div>
+        </div>
+      </div>
+
+      <div class="ctx-pane">
+        <div class="ctx-pane-head">
+          <span id="ctxFilesTitle">File vừa thay đổi</span>
+          <span id="ctxFilesCount" class="badge">0</span>
+        </div>
+        <div id="ctxFilesList" class="file-list">
+          <div class="empty-state">Đang quét thư mục dự án...</div>
+        </div>
+        <details id="diffDetails" class="diff-details hidden">
+          <summary>
+            <span>Xem diff rút gọn</span>
+            <span class="badge">Git diff</span>
+          </summary>
+          <div id="ctxDiffStat" class="diff-stat hidden"></div>
+          <pre id="ctxDiffExcerpt" class="diff-pre"></pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Next AI Picker & Specific Instruction -->
+  <section class="card card-hero" aria-label="Chọn AI tiếp theo và giao yêu cầu">
+    <div class="card-head">
+      <div class="card-title-group">
+        <h2 class="card-title">Chọn AI tiếp theo &amp; Giao yêu cầu cụ thể</h2>
+        <span class="card-sub">Tự do chọn bất kỳ AI nào — chạy 100% qua Local MCP / CLI</span>
+      </div>
+    </div>
+
+    <div class="ai-select-grid" id="aiSelectGrid" role="radiogroup" aria-label="Chọn AI tiếp theo"></div>
+
+    <div class="instruction-wrap">
+      <div class="instruction-head">
+        <label class="instruction-label" for="instructionInput">Bạn muốn AI này làm gì?</label>
+        <div class="mode-row" id="modeChips">
+          <button type="button" class="mode-chip active" data-mode="review">🔍 Review dự án</button>
+          <button type="button" class="mode-chip" data-mode="continue">▶ Làm tiếp phần còn lại</button>
+          <button type="button" class="mode-chip" data-mode="improve">✨ Tối ưu lại</button>
+        </div>
+      </div>
+      <textarea
+        id="instructionInput"
+        class="instruction-box"
+        placeholder="Nhập yêu cầu cụ thể cho AI tiếp theo (ví dụ: Kiểm tra lại hàm xử lý đăng nhập, chạy test và báo cáo lỗi còn tồn đọng)..."
+      ></textarea>
+    </div>
+
+    <div class="action-bar">
+      <div class="action-left">
+        <button type="button" id="btnPickImages" class="btn btn-sm">🖼 Đính kèm ảnh</button>
+        <div id="attachedImagesList" class="img-chips"></div>
+      </div>
+      <div class="action-left">
+        <div class="channel-toggle" role="group" aria-label="Kênh chuyển tiếp">
+          <button type="button" class="ch-mode-btn active" data-channel-mode="app-cli">App → CLI</button>
+          <button type="button" class="ch-mode-btn" data-channel-mode="direct-cli">Chạy thẳng CLI</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="submit-row">
+      <div id="channelModeHint" class="channel-hint">Ưu tiên mở App + chép sẵn lệnh gọi Checkpoint, lỗi thì tự chuyển sang CLI.</div>
+      <button type="button" id="btnSwitchSubmit" class="btn btn-claude btn-switch-main">Chuyển sang Claude →</button>
+    </div>
+
+    <div id="switchResultBox" class="result-box hidden">
+      <div class="result-head">
+        <span id="switchResultTitle"></span>
+        <div class="btn-row">
+          <button type="button" id="btnStopLiveCli" class="btn btn-xs btn-danger hidden">⏹ Dừng</button>
+          <button type="button" id="btnCopyLastPrompt" class="btn btn-xs hidden">Chép lại lời nhắn</button>
+        </div>
+      </div>
+      <div id="switchAttemptTrail" class="attempt-trail hidden"></div>
+      <div id="switchResultMeta" class="muted-text hidden"></div>
+      <div id="switchCliTail" class="cli-live-tail hidden"></div>
+    </div>
+  </section>
+
+  <!-- Compact Recent Handoffs -->
+  <section class="card" aria-label="Lượt bàn giao gần đây">
+    <div class="card-head">
+      <div class="card-title-group">
+        <h2 class="card-title">Bàn giao gần đây</h2>
+        <span id="recentCountBadge" class="badge">0</span>
+      </div>
+      <div class="btn-row">
+        <span id="pollLabel" class="muted-text">Tự đồng bộ mỗi 2,5 giây</span>
+        <button type="button" id="btnClearHistory" class="btn btn-xs btn-ghost">🗑 Xóa lịch sử &amp; Log</button>
+      </div>
+    </div>
+    <div id="recentHistoryList" class="recent-list">
+      <div class="empty-state">Chưa có lượt bàn giao nào. Chọn AI ở trên và bấm nút Chuyển sang để bắt đầu.</div>
+    </div>
+  </section>
+</main>
+
+<!-- Dedicated Slide-Over Drawer: Audit Log & Server Log -->
+<div id="auditBackdrop" class="drawer-backdrop">
+  <aside class="drawer" role="dialog" aria-modal="true" aria-label="Audit Log và Server Log">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title">📜 Audit Log &amp; Nhật ký Server</h2>
+        <div class="drawer-sub">Theo dõi mọi tool Local MCP mà AI đã gọi và trạng thái thực thi</div>
+      </div>
+      <div class="btn-row">
+        <button type="button" id="btnClearAudit" class="btn btn-sm btn-danger">🗑 Xóa lịch sử &amp; Log</button>
+        <button type="button" id="btnCloseAudit" class="btn btn-sm btn-ghost">✕ Đóng</button>
+      </div>
+    </div>
+
+    <nav class="drawer-tabs">
+      <button type="button" class="d-tab active" data-audit-tab="audit">
+        <span>Audit Log</span>
+        <span id="auditCountBadge" class="badge">0</span>
+      </button>
+      <button type="button" class="d-tab" data-audit-tab="server">
+        <span>Server Log</span>
+        <span id="serverLogCountBadge" class="badge">0</span>
+      </button>
+    </nav>
+
+    <div class="drawer-body">
+      <div id="auditPanel-audit" class="tab-panel active">
+        <div class="sub-card">
+          <div class="btn-row">
+            <input id="auditFilterInput" type="text" class="input flex-1" placeholder="Tìm theo tên tool hoặc lỗi..." />
+            <select id="auditStatusFilter" class="select w-auto">
+              <option value="all">Tất cả trạng thái</option>
+              <option value="ok">Chỉ OK</option>
+              <option value="err">Chỉ Lỗi</option>
+            </select>
+          </div>
+          <div class="table-wrap spacer-top">
+            <table class="audit-table">
+              <thead>
+                <tr><th>Thời gian</th><th>Tool</th><th>Trạng thái</th><th>ms</th><th>Tham số / Lỗi</th></tr>
+              </thead>
+              <tbody id="auditTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="auditPanel-server" class="tab-panel">
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Log Local MCP Server</h3>
+            <div class="btn-row">
+              <label class="inline-check"><input type="checkbox" id="chkAutoScroll" checked /><span>Tự cuộn</span></label>
+              <button type="button" id="btnCopyServerLogs" class="btn btn-xs">Chép log</button>
+            </div>
+          </div>
+          <div id="serverLogTerminal" class="terminal"></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- Slide-Over Drawer: Settings -->
+<div id="settingsBackdrop" class="drawer-backdrop">
+  <aside class="drawer" role="dialog" aria-modal="true" aria-label="Cài đặt">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title">⚙ Cài đặt</h2>
+        <div class="drawer-sub">Cấu hình Local MCP, bảo mật thư mục &amp; Pipeline CLI tự động</div>
+      </div>
+      <button type="button" id="btnCloseSettings" class="btn btn-sm btn-ghost">✕ Đóng</button>
+    </div>
+
+    <div class="drawer-quick">
+      <div class="quick-toggles">
+        <div class="toggle-box">
+          <div>
+            <div class="toggle-title">Khởi động cùng Windows (chạy ngầm)</div>
+            <div class="toggle-desc">Thu gọn xuống khay hệ thống (--minimized)</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="optAutostartEnabled" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <div class="toggle-box">
+          <div>
+            <div class="toggle-title">Tự bật Local MCP khi mở app</div>
+            <div class="toggle-desc">Tự chạy khi đã chọn thư mục dự án</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="optAutostartServer" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" id="btnRefreshChannels" class="btn btn-sm">🔄 Quét lại App &amp; CLI</button>
+        <button type="button" id="btnCreateShortcut" class="btn btn-sm">📌 Tạo lối tắt Desktop</button>
+        <button type="button" id="btnQuitApp" class="btn btn-sm btn-danger">⏻ Tắt hẳn App &amp; Server</button>
+      </div>
+    </div>
+
+    <nav class="drawer-tabs">
+      <button type="button" class="d-tab active" data-drawer-tab="local-mcp">Local MCP</button>
+      <button type="button" class="d-tab" data-drawer-tab="security">
+        <span>Bảo mật &amp; Thư mục</span>
+        <span id="tabDirtyDot" class="dirty-dot hidden"></span>
+      </button>
+      <button type="button" class="d-tab" data-drawer-tab="pipeline">
+        <span>Pipeline CLI</span>
+        <span id="tabPipelineBadge" class="badge badge-warn hidden">RUN</span>
+      </button>
+    </nav>
+
+    <div class="drawer-body">
+      <!-- Tab 1: Local MCP -->
+      <div id="tabPanel-local-mcp" class="tab-panel active">
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Trạng thái Local MCP Server</h3>
+            <a id="btnOpenDashboard" class="btn btn-xs btn-ghost hidden" href="#" target="_blank" rel="noopener noreferrer">Mở Dashboard ↗</a>
+          </div>
+          <div class="stat-mini-grid">
+            <div class="stat-mini">
+              <div class="stat-mini-label">Local MCP</div>
+              <div id="miniServerVal" class="stat-mini-val off">Đã dừng</div>
+              <div id="miniServerSub" class="muted-text">127.0.0.1:8123</div>
+            </div>
+            <div class="stat-mini">
+              <div class="stat-mini-label">Quyền Shell</div>
+              <div id="miniShellVal" class="stat-mini-val ok">Bật</div>
+              <div id="miniShellSub" class="muted-text">Trong phạm vi dự án</div>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btnStartServer" class="btn btn-sm btn-success">Bật Server</button>
+            <button type="button" id="btnStopServer" class="btn btn-sm btn-danger">Dừng Server</button>
+            <button type="button" id="btnRestartServer" class="btn btn-sm">Khởi động lại</button>
+            <button type="button" id="btnReclaimSettings" class="btn btn-sm">🧹 Dọn cổng &amp; Bật lại</button>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Địa chỉ cố định &amp; Bearer Key</h3>
+            <div class="btn-row">
+              <button type="button" id="btnToggleKeys" class="btn btn-xs">Hiện khóa</button>
+              <button type="button" id="btnRegenKeys" class="btn btn-xs btn-amber">Đổi Bearer Key</button>
+            </div>
+          </div>
+
+          <div class="endpoint-block">
+            <div class="endpoint-label">
+              <span>Local MCP URL (cố định, dán 1 lần dùng mãi)</span>
+              <span class="badge badge-ok">127.0.0.1</span>
+            </div>
+            <div class="endpoint-row">
+              <div id="localMcpUrlBox" class="mono-box">http://127.0.0.1:8123/mcp</div>
+              <button type="button" id="btnCopyLocalUrl" class="btn btn-xs">Chép</button>
+            </div>
+          </div>
+
+          <div class="endpoint-block">
+            <div class="endpoint-label"><span>Authorization Bearer Key</span></div>
+            <div class="endpoint-row">
+              <div id="bearerKeyBox" class="mono-box">••••</div>
+              <button type="button" id="btnCopyBearerKey" class="btn btn-xs">Chép</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Cấu hình JSON dán 1 lần</h3>
+            <span class="muted-text">URL cố định, không bao giờ đổi</span>
+          </div>
+          <div id="guidesContainer"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Security & Folders -->
+      <div id="tabPanel-security" class="tab-panel">
+        <div class="sticky-save-bar">
+          <div class="btn-row">
+            <span id="settingsDirtyBadge" class="badge badge-warn hidden">Chưa lưu thay đổi</span>
+            <span id="envFileHint" class="muted-text">File cấu hình: .env</span>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btnResetSettings" class="btn btn-xs btn-ghost hidden">Hoàn tác</button>
+            <button type="button" id="btnSaveConfig" class="btn btn-sm btn-primary">Lưu cấu hình</button>
+            <button type="button" id="btnSaveAndRestart" class="btn btn-sm btn-success">Lưu &amp; Khởi động lại</button>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Thư mục dự án đang mở</h3>
+            <button type="button" id="btnSecChangeProject" class="btn btn-xs">📁 Đổi dự án</button>
+          </div>
+          <div id="secActiveProjectBox" class="mono-box">Chưa chọn thư mục</div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Đường dẫn bị khóa (MCP_DENY_PATHS)</h3>
+            <button type="button" id="btnPickDenied" class="btn btn-xs">+ Chặn thư mục</button>
+          </div>
+          <div id="deniedPathsList" class="path-list"></div>
+          <div class="inline-add">
+            <input type="text" id="manualDeniedInput" class="input mono" placeholder="Nhập đường dẫn cần chặn..." />
+            <button type="button" id="btnAddDenied" class="btn btn-sm">Thêm</button>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <h3 class="sub-card-title">Quyền chạy lệnh &amp; Cổng kết nối</h3>
+          <div class="spacer-top-sm toggle-box">
+            <div>
+              <div class="toggle-title">Cho phép chạy lệnh Shell (MCP_ENABLE_SHELL)</div>
+              <div class="toggle-desc">AI có thể chạy lệnh build/test bên trong thư mục dự án</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optShellEnabled" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="grid-3 spacer-top">
+            <div class="field">
+              <label class="field-label" for="optPort">PORT</label>
+              <input id="optPort" type="number" class="input mono" min="1" max="65535" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="optCommandTimeout">MCP_COMMAND_TIMEOUT (ms)</label>
+              <input id="optCommandTimeout" type="number" class="input mono" min="1000" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="optMaxOutput">MCP_MAX_OUTPUT (bytes)</label>
+              <input id="optMaxOutput" type="number" class="input mono" min="1024" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Pipeline CLI -->
+      <div id="tabPanel-pipeline" class="tab-panel">
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Pipeline CLI tự động nhiều bước</h3>
+            <span id="plStatusBadge" class="badge">Sẵn sàng</span>
+          </div>
+          <div id="plErrorBanner" class="banner error hidden">
+            <span>⛔</span>
+            <div id="plErrorText"></div>
+          </div>
+
+          <div class="btn-row spacer-top-sm">
+            <button type="button" class="btn btn-xs" data-pl-preset="claude-codex">Mẫu: Claude → Codex</button>
+            <button type="button" class="btn btn-xs" data-pl-preset="claude-codex-gemini">Mẫu: Claude → Codex → Gemini</button>
+            <button type="button" class="btn btn-xs" data-pl-preset="gemini-claude-codex">Mẫu: Gemini → Claude → Codex</button>
+          </div>
+
+          <div class="field spacer-top">
+            <label class="field-label" for="plWorkingDir">Thư mục làm việc</label>
+            <div class="btn-row">
+              <input id="plWorkingDir" type="text" class="input mono flex-1" placeholder="Đường dẫn thư mục dự án..." />
+              <button type="button" id="btnPlPickFolder" class="btn btn-xs">📁 Chọn</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="plGoal">Mục tiêu tổng thể (Goal)</label>
+            <textarea id="plGoal" class="textarea" placeholder="Ví dụ: Kiểm tra lỗi build, sửa tối thiểu, chạy test và tóm tắt thay đổi..."></textarea>
+          </div>
+
+          <div class="field">
+            <div class="sub-card-head">
+              <span class="field-label no-margin">Danh sách bước</span>
+              <button type="button" id="btnPlAddStep" class="btn btn-xs">+ Thêm bước</button>
+            </div>
+            <div id="plStepsList"></div>
+          </div>
+
+          <div class="grid-3">
+            <div class="field">
+              <label class="field-label" for="plMaxSteps">Số bước tối đa</label>
+              <input id="plMaxSteps" type="number" class="input mono" min="1" max="10" value="5" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="plTimeoutSec">Timeout/bước (giây)</label>
+              <input id="plTimeoutSec" type="number" class="input mono" min="30" max="1800" value="300" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="plAutoApprove">Chế độ quyền</label>
+              <label class="inline-check spacer-top-sm">
+                <input type="checkbox" id="plAutoApprove" />
+                <span>Tự duyệt lệnh CLI</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="btn-row spacer-top">
+            <button type="button" id="btnPipelineStart" class="btn btn-sm btn-primary">▶ Chạy Pipeline</button>
+            <button type="button" id="btnPipelineStop" class="btn btn-sm btn-danger" disabled>⏹ Dừng</button>
+            <button type="button" id="btnPipelineClear" class="btn btn-sm btn-ghost">Xóa log</button>
+            <button type="button" id="btnPlCopyLogs" class="btn btn-xs">Chép log</button>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-card-head">
+            <h3 class="sub-card-title">Tiến độ &amp; Output trực tiếp</h3>
+            <label class="inline-check"><input type="checkbox" id="chkPlAutoScroll" checked /><span>Tự cuộn</span></label>
+          </div>
+          <div id="plRunMeta" class="muted-text">Chưa có lượt chạy nào.</div>
+          <div class="pl-progress-bar"><div id="plProgressFill" class="pl-progress-fill"></div></div>
+          <div id="plProgressCards" class="pl-pcard-grid"></div>
+          <div id="plLogTerminal" class="terminal spacer-top"><div class="muted-text">(Chưa có log pipeline)</div></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- Confirm Modal -->
+<div id="modalBackdrop" class="modal-backdrop">
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <h3 id="modalTitle" class="modal-title"></h3>
+    <div id="modalBody" class="modal-body"></div>
+    <div class="modal-foot">
+      <button type="button" id="modalCancel" class="btn btn-sm btn-ghost">Hủy</button>
+      <button type="button" id="modalConfirm" class="btn btn-sm btn-primary">Xác nhận</button>
+    </div>
+  </div>
+</div>
+
+<!-- Quit Overlay -->
+<div id="quitOverlay" class="quit-overlay">
+  <div>
+    <h2>Đã tắt AI Handoff MCP</h2>
+    <p class="muted-text">Local MCP Server đã được đóng an toàn. Bạn có thể đóng cửa sổ này.</p>
+  </div>
+</div>
+
+<div id="toastWrap" class="toast-wrap"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var POLL_INTERVAL = 2500;
+  var AI_LIST = ['claude', 'chatgpt', 'gemini'];
+  var AI_META = {
+    claude: { id: 'claude', name: 'Claude', cardTitle: 'Claude', btnLabel: 'Chuyển sang Claude →' },
+    chatgpt: { id: 'chatgpt', name: 'ChatGPT', cardTitle: 'ChatGPT / Codex', btnLabel: 'Chuyển sang ChatGPT / Codex →' },
+    gemini: { id: 'gemini', name: 'Gemini', cardTitle: 'Gemini', btnLabel: 'Chuyển sang Gemini →' }
+  };
+  var CHANNEL_LABEL = { app: 'App', cli: 'CLI' };
+  var MODE_PRESETS = {
+    review: 'Đọc checkpoint mới nhất và review dự án, góp ý cụ thể các điểm cần lưu ý.',
+    continue: 'Đọc checkpoint mới nhất để nắm tiến độ, sau đó làm tiếp phần công việc còn lại và chạy kiểm thử nếu phù hợp.',
+    improve: 'Rà soát phần vừa làm ở ca trước, đề xuất và áp dụng cải tiến tối thiểu để code sạch, rõ ràng và ổn định hơn.'
+  };
+
+  // Automatically inject X-App-Token on ALL /api/* fetch calls
+  var rawFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    var urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    var opts = Object.assign({}, init || {});
+    if (urlStr.indexOf('/api/') === 0 || (urlStr.indexOf('://') === -1 && urlStr.indexOf('/api/') !== -1)) {
+      var headers = new Headers(opts.headers || {});
+      if (!headers.has('X-App-Token')) {
+        headers.set('X-App-Token', window.__APP_TOKEN__ || '');
+      }
+      opts.headers = headers;
+    }
+    return rawFetch(input, opts);
+  };
+
+  var state = null;
+  var pollTimer = null;
+  var isQuitting = false;
+  var busyAction = false;
+  var pickingProject = false;
+  var switchingTarget = null;
+  var refreshingContext = false;
+  var showKeys = false;
+
+  // Main workspace state (never overwritten by 2.5s polling)
+  var selectedTargetAi = 'claude';
+  var selectedMode = 'review';
+  var channelMode = 'app-cli'; // 'app-cli' | 'direct-cli'
+  var channelModeLockedUntil = 0;
+  var attachedImages = [];
+  var lastSwitchResult = null;
+  var lastPromptText = '';
+  var waitingCliRun = false;
+
+  // Render signatures (prevent flicker & keep open <details>)
+  var lastContextSig = '';
+  var lastCheckpointSig = '';
+  var lastChannelsSig = '';
+  var lastRecentSig = '';
+
+  // Drawer state
+  var auditDrawerOpen = false;
+  var activeAuditTab = 'audit';
+  var settingsDrawerOpen = false;
+  var activeSettingsTab = 'local-mcp';
+  var settingsInitialized = false;
+  var settingsDirty = false;
+  var lastConfigSig = '';
+  var lastGuidesSig = '';
+  var lastAuditSig = '';
+  var lastServerLogSig = '';
+  var lastPlProgressSig = '';
+  var lastPlLogSig = '';
+  var plFormInitialized = false;
+  var plWorkingDirInitialized = false;
+  var plBusy = false;
+  var openAuditRows = new Set();
+  var modalConfirmFn = null;
+
+  var settingsDraft = {
+    deniedPaths: [],
+    extraDeniedPaths: [],
+    shellEnabled: true,
+    port: 8123,
+    commandTimeout: 30000,
+    maxOutput: 1048576
+  };
+
+  var pipelineDraft = {
+    steps: [
+      { ai: 'claude', instruction: 'Đọc cấu trúc dự án, phân tích yêu cầu và lập kế hoạch.' },
+      { ai: 'codex', instruction: 'Triển khai thay đổi code và chạy kiểm thử.' }
+    ]
+  };
+
+  function el(id) { return document.getElementById(id); }
+
+  function escapeHtml(val) {
+    return String(val == null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function normPathKey(p) {
+    return String(p || '').trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  }
+
+  function baseName(p) {
+    var s = String(p || '').replace(/\\/g, '/');
+    var idx = s.lastIndexOf('/');
+    return idx >= 0 ? s.slice(idx + 1) : s;
+  }
+
+  function normalizeAiId(val) {
+    var low = String(val || '').trim().toLowerCase();
+    if (low === 'codex' || low === 'openai') return 'chatgpt';
+    if (low === 'claude' || low === 'chatgpt' || low === 'gemini') return low;
+    return '';
+  }
+
+  function aiDisplayName(id) {
+    var key = normalizeAiId(id);
+    if (key && AI_META[key]) return AI_META[key].name;
+    var s = String(id || '').trim();
+    if (!s || s.toLowerCase() === 'user' || s.toLowerCase() === 'unknown') return 'Bạn';
+    return s;
+  }
+
+  function formatTime(iso) {
+    if (!iso) return '';
+    try {
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) +
+        ' ' + d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
+    } catch (e) {
+      return String(iso);
+    }
+  }
+
+  function maskSecret(s) {
+    var t = String(s || '');
+    if (!t) return '';
+    if (showKeys) return t;
+    if (t.length <= 8) return '••••';
+    return t.slice(0, 4) + '••••' + t.slice(-4);
+  }
+
+  function showToast(msg, kind) {
+    var wrap = el('toastWrap');
+    var node = document.createElement('div');
+    node.className = 'toast' + (kind ? ' ' + kind : '');
+    node.textContent = String(msg || '');
+    wrap.appendChild(node);
+    setTimeout(function () {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }, 3400);
+  }
+
+  function copyText(text, label) {
+    if (!text) {
+      showToast('Không có nội dung để sao chép', 'warn');
+      return;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        showToast('Đã sao chép ' + (label || 'vào clipboard'), 'ok');
+      }).catch(function () {
+        fallbackCopy(text, label);
+      });
+    } else {
+      fallbackCopy(text, label);
+    }
+  }
+
+  function fallbackCopy(text, label) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('Đã sao chép ' + (label || 'vào clipboard'), 'ok');
+    } catch (e) {
+      showToast('Không thể sao chép tự động', 'err');
+    }
+    document.body.removeChild(ta);
+  }
+
+  function openModal(opts) {
+    el('modalTitle').textContent = opts.title || 'Xác nhận';
+    el('modalBody').innerHTML = opts.bodyHtml || '';
+    var btn = el('modalConfirm');
+    btn.textContent = opts.confirmText || 'Xác nhận';
+    btn.className = 'btn btn-sm ' + (opts.confirmClass || 'btn-primary');
+    modalConfirmFn = opts.onConfirm || null;
+    el('modalBackdrop').classList.add('open');
+  }
+
+  function closeModal() {
+    el('modalBackdrop').classList.remove('open');
+    modalConfirmFn = null;
+  }
+
+  async function apiPost(path, payload) {
+    var res = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-App-Token': window.__APP_TOKEN__ || ''
+      },
+      body: JSON.stringify(payload || {})
+    });
+    var data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) {
+      throw new Error((data && (data.error || data.message)) || ('Lỗi HTTP ' + res.status));
+    }
+    return data || {};
+  }
+
+  async function fetchState() {
+    if (isQuitting) return;
+    try {
+      var res = await fetch('/api/state', {
+        cache: 'no-store',
+        headers: { 'X-App-Token': window.__APP_TOKEN__ || '' }
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      state = await res.json();
+      el('connLostBanner').classList.add('hidden');
+      el('pollLabel').textContent = 'Đã đồng bộ · ' + new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      renderAll();
+    } catch (e) {
+      if (!isQuitting) {
+        el('connLostBanner').classList.remove('hidden');
+        el('pollLabel').textContent = 'Đang kết nối lại...';
+      }
+    }
+  }
+
+  function getActiveProject() {
+    if (!state) return '';
+    return String(state.activeProject || (state.config && state.config.activeProject) || '').trim();
+  }
+
+  function getChannelForAi(aiId) {
+    var list = (state && Array.isArray(state.channels)) ? state.channels : [];
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].id || '').toLowerCase() === aiId) return list[i];
+    }
+    return {
+      id: aiId,
+      name: aiDisplayName(aiId),
+      app: { available: false, label: aiDisplayName(aiId) + ' App', detail: 'Chưa phát hiện' },
+      cli: { available: false, label: aiId + ' CLI', detail: 'Chưa cài đặt' }
+    };
+  }
+
+  function renderProjectGate() {
+    var required = Boolean(state && state.projectRequired);
+    var gate = el('projectGate');
+    gate.classList.toggle('hidden', !required);
+    if (!required) {
+      el('gateErrorBox').classList.add('hidden');
+    }
+  }
+
+  function renderTopBar() {
+    var run = (state && state.running) || {};
+    var dot = el('topStatusDot');
+    var txt = el('topStatusText');
+    dot.className = 'status-dot';
+    if (run.server) {
+      dot.classList.add('online');
+      txt.textContent = 'Đang chạy';
+    } else if (run.starting) {
+      dot.classList.add('starting');
+      txt.textContent = 'Đang khởi động...';
+    } else if (state && state.lastError) {
+      dot.classList.add('error');
+      txt.textContent = 'Đang dừng';
+    } else {
+      txt.textContent = 'Đang dừng';
+    }
+
+    if (state && state.lastError) {
+      el('lastErrorBanner').classList.remove('hidden');
+      el('lastErrorText').innerHTML = '<strong>Lỗi gần nhất:</strong> ' + escapeHtml(state.lastError);
+    } else {
+      el('lastErrorBanner').classList.add('hidden');
+    }
+
+    var active = getActiveProject();
+    var pEl = el('topProjectPath');
+    pEl.textContent = active || 'Chưa chọn thư mục';
+    pEl.parentNode.setAttribute('title', active || 'Chưa chọn thư mục dự án');
+
+    var secBox = el('secActiveProjectBox');
+    if (secBox) secBox.textContent = active || 'Chưa chọn thư mục';
+
+    var auditCount = (state && Array.isArray(state.audit)) ? state.audit.length : 0;
+    el('topAuditBadge').textContent = String(auditCount);
+  }
+
+  function statusBadgeClass(st) {
+    var s = String(st || '').trim();
+    if (s === 'M') return 'st-M';
+    if (s === 'A') return 'st-A';
+    if (s === 'D') return 'st-D';
+    if (s === 'R') return 'st-R';
+    if (s === '?') return 'st-Q';
+    return 'st-recent';
+  }
+
+  function renderContextSection() {
+    var cp = (state && state.latestCheckpoint)
+      ? state.latestCheckpoint
+      : ((state && state.hub && state.hub.latestCheckpoint) ? state.hub.latestCheckpoint : null);
+    var cpSig = JSON.stringify(cp || null);
+    if (cpSig !== lastCheckpointSig) {
+      lastCheckpointSig = cpSig;
+      var cpBody = el('checkpointBody');
+      var cpTime = el('cpTimeBadge');
+      if (!cp || (!cp.summary && !cp.nextFocus)) {
+        cpTime.textContent = '';
+        cpBody.innerHTML =
+          '<div class="cp-tip">' +
+          '💡 Khi AI hiện tại làm xong ca, nhắn nó: <strong>“Lưu checkpoint lại”</strong> qua Local MCP.' +
+          '</div>';
+      } else {
+        var cpAi = normalizeAiId(cp.ai);
+        cpTime.textContent = cp.createdAt ? formatTime(cp.createdAt) : '';
+        var html = '<div class="cp-stack">';
+        html += '<div class="cp-head-row">';
+        html += '<span class="ai-tag ' + escapeHtml(cpAi) + '">' + escapeHtml(aiDisplayName(cp.ai)) + '</span>';
+        if (cp.projectDir) {
+          html += '<span class="muted-text mono-sm" title="' + escapeHtml(cp.projectDir) + '">' + escapeHtml(baseName(cp.projectDir)) + '</span>';
+        }
+        html += '</div>';
+        if (cp.summary) html += '<div class="cp-summary">' + escapeHtml(cp.summary) + '</div>';
+        if (Array.isArray(cp.decisions) && cp.decisions.length > 0) {
+          html += '<div class="cp-label">Quyết định</div><div class="cp-chips">';
+          for (var d = 0; d < cp.decisions.length; d++) {
+            html += '<span class="cp-chip">' + escapeHtml(cp.decisions[d]) + '</span>';
+          }
+          html += '</div>';
+        }
+        if (Array.isArray(cp.openIssues) && cp.openIssues.length > 0) {
+          html += '<div class="cp-label">Vấn đề mở</div><ul class="cp-issues">';
+          for (var oi = 0; oi < cp.openIssues.length; oi++) {
+            html += '<li>' + escapeHtml(cp.openIssues[oi]) + '</li>';
+          }
+          html += '</ul>';
+        }
+        if (cp.nextFocus) {
+          html += '<div class="cp-next"><strong>Bước tiếp:</strong> ' + escapeHtml(cp.nextFocus) + '</div>';
+        }
+        html += '</div>';
+        cpBody.innerHTML = html;
+      }
+    }
+
+    var ctx = (state && state.projectContext) ? state.projectContext : null;
+    var sig = JSON.stringify(ctx ? [
+      ctx.projectDir, ctx.isGitRepo, ctx.branch, ctx.scannedAt,
+      ctx.changedFiles, ctx.diffStat, ctx.diffExcerpt
+    ] : null);
+    if (sig !== lastContextSig) {
+      lastContextSig = sig;
+      var repoBadge = el('ctxRepoBadge');
+      var filesTitle = el('ctxFilesTitle');
+      var filesCount = el('ctxFilesCount');
+      var filesList = el('ctxFilesList');
+      var diffDetails = el('diffDetails');
+      var diffStatEl = el('ctxDiffStat');
+      var diffPreEl = el('ctxDiffExcerpt');
+
+      if (!ctx) {
+        repoBadge.textContent = 'Thư mục thường';
+        repoBadge.className = 'badge';
+        filesTitle.textContent = 'File vừa thay đổi';
+        filesCount.textContent = '0';
+        filesList.innerHTML = '<div class="empty-state">Chưa có dữ liệu quét. Bấm “🔄 Quét lại” để cập nhật.</div>';
+        diffDetails.classList.add('hidden');
+      } else {
+        if (ctx.isGitRepo) {
+          repoBadge.textContent = 'git: ' + (ctx.branch || 'HEAD');
+          repoBadge.className = 'badge badge-git';
+          filesTitle.textContent = 'File vừa thay đổi (Git)';
+        } else {
+          repoBadge.textContent = 'Thư mục thường';
+          repoBadge.className = 'badge';
+          filesTitle.textContent = 'File mới sửa gần đây';
+        }
+
+        var files = Array.isArray(ctx.changedFiles) ? ctx.changedFiles : [];
+        filesCount.textContent = String(files.length);
+        if (!files.length) {
+          filesList.innerHTML = '<div class="empty-state">' + (ctx.isGitRepo ? 'Không có file nào chưa commit (working tree sạch).' : 'Không tìm thấy file gần đây.') + '</div>';
+        } else {
+          var fHtml = '';
+          for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            var st = String(f.status || 'recent');
+            fHtml += '<div class="file-row" title="' + escapeHtml(f.path || '') + '">';
+            fHtml += '<span class="file-status ' + statusBadgeClass(st) + '">' + escapeHtml(st) + '</span>';
+            fHtml += '<span class="file-path">' + escapeHtml(f.path || '') + '</span>';
+            if (f.modifiedAt) {
+              fHtml += '<span class="file-time">' + escapeHtml(formatTime(f.modifiedAt)) + '</span>';
+            }
+            fHtml += '</div>';
+          }
+          filesList.innerHTML = fHtml;
+        }
+
+        var hasDiff = Boolean(ctx.diffExcerpt && String(ctx.diffExcerpt).trim());
+        diffDetails.classList.toggle('hidden', !hasDiff);
+        if (hasDiff) {
+          if (ctx.diffStat && String(ctx.diffStat).trim()) {
+            diffStatEl.textContent = String(ctx.diffStat).trim();
+            diffStatEl.classList.remove('hidden');
+          } else {
+            diffStatEl.classList.add('hidden');
+          }
+          diffPreEl.textContent = String(ctx.diffExcerpt);
+        }
+      }
+    }
+  }
+
+  function renderAiCards(force) {
+    var cardsData = AI_LIST.map(function (id) { return getChannelForAi(id); });
+    var sig = JSON.stringify([cardsData, selectedTargetAi]);
+    if (!force && sig === lastChannelsSig) return;
+    lastChannelsSig = sig;
+
+    var grid = el('aiSelectGrid');
+    var html = '';
+    for (var i = 0; i < cardsData.length; i++) {
+      var ch = cardsData[i];
+      var id = ch.id;
+      var meta = AI_META[id];
+      var isSel = selectedTargetAi === id;
+      html += '<button type="button" class="ai-card ' + id + (isSel ? ' selected' : '') + '" data-select-ai="' + id + '" role="radio" aria-checked="' + (isSel ? 'true' : 'false') + '">';
+      html += '<div class="ai-card-head">';
+      html += '<div class="ai-card-title-wrap"><span class="ai-dot ' + id + '"></span><span class="ai-card-title">' + escapeHtml(meta.cardTitle) + '</span></div>';
+      html += '<span class="ai-selected-mark">' + (isSel ? '✓' : '') + '</span>';
+      html += '</div>';
+      html += '<div class="channel-pills">';
+      var types = ['app', 'cli'];
+      for (var t = 0; t < types.length; t++) {
+        var key = types[t];
+        var info = ch[key] || { available: false, label: CHANNEL_LABEL[key], detail: '' };
+        var tip = (info.label || CHANNEL_LABEL[key]) + (info.detail ? ' — ' + info.detail : (info.available ? ' (Sẵn sàng)' : ' (Chưa phát hiện)'));
+        html += '<span class="ch-pill' + (info.available ? ' ok' : '') + '" title="' + escapeHtml(tip) + '">';
+        html += '<span class="mini-dot"></span>' + CHANNEL_LABEL[key] + '</span>';
+      }
+      html += '</div>';
+      html += '</button>';
+    }
+    grid.innerHTML = html;
+
+    var btns = grid.querySelectorAll('[data-select-ai]');
+    for (var b = 0; b < btns.length; b++) {
+      btns[b].addEventListener('click', function () {
+        selectedTargetAi = this.getAttribute('data-select-ai');
+        renderAiCards(true);
+        syncSubmitButton();
+      });
+    }
+  }
+
+  function syncModeChips() {
+    var mBtns = document.querySelectorAll('[data-mode]');
+    for (var i = 0; i < mBtns.length; i++) {
+      mBtns[i].classList.toggle('active', mBtns[i].getAttribute('data-mode') === selectedMode);
+    }
+  }
+
+  function syncChannelModeControls() {
+    var btns = document.querySelectorAll('[data-channel-mode]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', btns[i].getAttribute('data-channel-mode') === channelMode);
+    }
+    el('channelModeHint').textContent = channelMode === 'direct-cli'
+      ? 'Chạy thẳng CLI ngầm ngay trong ứng dụng kèm output trực tiếp.'
+      : 'Ưu tiên mở App + chép sẵn lệnh gọi Checkpoint, lỗi thì tự chuyển sang CLI.';
+  }
+
+  function syncSubmitButton() {
+    var btn = el('btnSwitchSubmit');
+    var meta = AI_META[selectedTargetAi] || AI_META.claude;
+    btn.className = 'btn btn-' + selectedTargetAi + ' btn-switch-main';
+    btn.disabled = Boolean(switchingTarget);
+    btn.textContent = switchingTarget
+      ? ('⏳ Đang chuyển sang ' + meta.name + '...')
+      : meta.btnLabel;
+  }
+
+  function renderAttachedImages() {
+    var list = el('attachedImagesList');
+    if (!attachedImages.length) {
+      list.innerHTML = '';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < attachedImages.length; i++) {
+      var p = attachedImages[i];
+      html += '<span class="img-chip" title="' + escapeHtml(p) + '">';
+      html += '<span class="img-chip-name">🖼 ' + escapeHtml(baseName(p)) + '</span>';
+      html += '<button type="button" class="img-chip-del" data-del-img="' + i + '" title="Gỡ ảnh">×</button>';
+      html += '</span>';
+    }
+    list.innerHTML = html;
+    var delBtns = list.querySelectorAll('[data-del-img]');
+    for (var d = 0; d < delBtns.length; d++) {
+      delBtns[d].addEventListener('click', function () {
+        attachedImages.splice(parseInt(this.getAttribute('data-del-img'), 10), 1);
+        renderAttachedImages();
+      });
+    }
+  }
+
+  function renderSwitchResult() {
+    var box = el('switchResultBox');
+    var pl = (state && state.cli && state.cli.pipeline) ? state.cli.pipeline : null;
+    var isCliRunning = Boolean(pl && pl.status === 'running');
+
+    if (!lastSwitchResult && !(waitingCliRun && pl)) {
+      box.classList.add('hidden');
+      return;
+    }
+
+    box.classList.remove('hidden');
+    var titleEl = el('switchResultTitle');
+    var trailEl = el('switchAttemptTrail');
+    var metaEl = el('switchResultMeta');
+    var tailEl = el('switchCliTail');
+    var stopBtn = el('btnStopLiveCli');
+    var copyBtn = el('btnCopyLastPrompt');
+
+    var cls = 'result-box';
+    var message = '';
+    var attempts = [];
+
+    if (lastSwitchResult) {
+      message = lastSwitchResult.message || '';
+      attempts = Array.isArray(lastSwitchResult.attempts) ? lastSwitchResult.attempts : [];
+      if (lastSwitchResult.usedChannel === 'cli') {
+        cls += isCliRunning ? ' info' : (pl && pl.status === 'failed' ? ' err' : ' ok');
+      } else if (lastSwitchResult.ok === false) {
+        cls += ' err';
+      } else if (attempts.length > 1) {
+        cls += ' warn';
+      } else {
+        cls += ' ok';
+      }
+    } else {
+      cls += isCliRunning ? ' info' : ' ok';
+    }
+    box.className = cls;
+
+    if (lastSwitchResult && lastSwitchResult.usedChannel === 'cli' && isCliRunning) {
+      titleEl.textContent = '🤖 Đang chạy ngầm ' + aiDisplayName(lastSwitchResult.targetAi) + ' CLI...';
+    } else if (lastSwitchResult && lastSwitchResult.usedChannel === 'cli' && pl && pl.status === 'done') {
+      titleEl.textContent = '✅ CLI đã hoàn thành!';
+    } else if (lastSwitchResult && lastSwitchResult.usedChannel === 'cli' && pl && pl.status === 'failed') {
+      titleEl.textContent = '⛔ CLI gặp lỗi: ' + (pl.error || 'Xem output bên dưới');
+    } else {
+      titleEl.textContent = message || 'Đã gửi yêu cầu bàn giao.';
+    }
+
+    stopBtn.classList.toggle('hidden', !isCliRunning);
+    copyBtn.classList.toggle('hidden', !lastPromptText);
+
+    if (attempts.length > 0) {
+      var trailHtml = '<span>Kênh:</span>';
+      for (var i = 0; i < attempts.length; i++) {
+        var a = attempts[i];
+        if (i > 0) trailHtml += '<span>→</span>';
+        var label = CHANNEL_LABEL[String(a.channel || '').toLowerCase()] || String(a.channel || '?');
+        var reason = a.ok ? 'đã mở' : (a.reason || 'bỏ qua');
+        trailHtml += '<span class="attempt-pill ' + (a.ok ? 'ok' : 'fail') + '">' + escapeHtml(label + ' (' + reason + ')') + '</span>';
+      }
+      trailEl.innerHTML = trailHtml;
+      trailEl.classList.remove('hidden');
+    } else {
+      trailEl.classList.add('hidden');
+    }
+
+    if (lastSwitchResult && lastSwitchResult.taskId != null) {
+      metaEl.textContent = 'Đã ghi nhận bàn giao · Task #' + lastSwitchResult.taskId;
+      metaEl.classList.remove('hidden');
+    } else {
+      metaEl.classList.add('hidden');
+    }
+
+    var showTail = Boolean(lastSwitchResult && lastSwitchResult.usedChannel === 'cli' && pl && Array.isArray(pl.logs) && pl.logs.length > 0);
+    if (showTail) {
+      tailEl.textContent = pl.logs.slice(-16).join('\n');
+      tailEl.scrollTop = tailEl.scrollHeight;
+      tailEl.classList.remove('hidden');
+    } else {
+      tailEl.classList.add('hidden');
+    }
+  }
+
+  function renderRecentHistory() {
+    var hub = (state && state.hub) || {};
+    var tasks = Array.isArray(hub.tasks) ? hub.tasks.slice() : [];
+    tasks.sort(function (a, b) { return (Number(b.id) || 0) - (Number(a.id) || 0); });
+    var recent = tasks.slice(0, 6);
+    el('recentCountBadge').textContent = String(tasks.length);
+
+    var sig = JSON.stringify(recent.map(function (t) { return [t.id, t.title, t.fromAi, t.toAi, t.status, t.updatedAt]; }));
+    if (sig === lastRecentSig) return;
+    lastRecentSig = sig;
+
+    var listEl = el('recentHistoryList');
+    if (!recent.length) {
+      listEl.innerHTML = '<div class="empty-state">Chưa có lượt bàn giao nào. Chọn AI ở trên và bấm nút Chuyển sang để bắt đầu.</div>';
+      return;
+    }
+
+    var html = '';
+    for (var i = 0; i < recent.length; i++) {
+      var t = recent[i];
+      html += '<div class="recent-row">';
+      html += '<div class="recent-main">';
+      if (t.fromAi && t.fromAi !== 'user' && t.fromAi !== 'unknown') {
+        html += '<span class="ai-tag ' + escapeHtml(normalizeAiId(t.fromAi)) + '">' + escapeHtml(aiDisplayName(t.fromAi)) + '</span>';
+        html += '<span class="muted-text">→</span>';
+      }
+      html += '<span class="ai-tag ' + escapeHtml(normalizeAiId(t.toAi)) + '">' + escapeHtml(aiDisplayName(t.toAi)) + '</span>';
+      html += '<span class="recent-title" title="' + escapeHtml(t.title || '') + '">' + escapeHtml(t.title || '(Không tiêu đề)') + '</span>';
+      html += '<span class="recent-time">' + escapeHtml(formatTime(t.updatedAt || t.createdAt)) + '</span>';
+      html += '</div>';
+      html += '<div class="recent-actions">';
+      html += '<button type="button" class="qsw-btn claude" data-prefill-ai="claude" data-prefill-idx="' + i + '">Claude</button>';
+      html += '<button type="button" class="qsw-btn chatgpt" data-prefill-ai="chatgpt" data-prefill-idx="' + i + '">ChatGPT</button>';
+      html += '<button type="button" class="qsw-btn gemini" data-prefill-ai="gemini" data-prefill-idx="' + i + '">Gemini</button>';
+      html += '</div></div>';
+    }
+    listEl.innerHTML = html;
+
+    var pBtns = listEl.querySelectorAll('[data-prefill-ai]');
+    for (var b = 0; b < pBtns.length; b++) {
+      pBtns[b].addEventListener('click', function () {
+        var ai = this.getAttribute('data-prefill-ai');
+        var idx = parseInt(this.getAttribute('data-prefill-idx'), 10);
+        var item = recent[idx];
+        selectedTargetAi = ai;
+        renderAiCards(true);
+        syncSubmitButton();
+        if (item) {
+          el('instructionInput').value = 'Tiếp nối bàn giao #' + item.id + ': ' + (item.title || '');
+        }
+        el('instructionInput').focus();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        showToast('Đã chọn ' + aiDisplayName(ai) + ' & điền sẵn ngữ cảnh', 'ok');
+      });
+    }
+  }
+
+  // ── Dedicated Audit Log Drawer ──────────────────────────────────────
+  function renderAuditDrawer() {
+    if (!state) return;
+    var audit = Array.isArray(state.audit) ? state.audit : [];
+    var sLogs = (state.logs && Array.isArray(state.logs.server)) ? state.logs.server : [];
+    el('auditCountBadge').textContent = String(audit.length);
+    el('serverLogCountBadge').textContent = String(sLogs.length);
+    if (!auditDrawerOpen) return;
+
+    if (activeAuditTab === 'audit') {
+      var filter = String(el('auditFilterInput').value || '').trim().toLowerCase();
+      var sFilter = el('auditStatusFilter').value;
+      var sig = [audit.length, audit.length ? (audit[0].ts || '') : '', filter, sFilter].join('|');
+      if (sig === lastAuditSig) return;
+      lastAuditSig = sig;
+
+      var rows = audit.filter(function (a) {
+        if (sFilter === 'ok' && !a.ok) return false;
+        if (sFilter === 'err' && a.ok) return false;
+        if (filter && (String(a.tool || '') + ' ' + String(a.error || '')).toLowerCase().indexOf(filter) === -1) return false;
+        return true;
+      });
+      var body = el('auditTableBody');
+      if (!rows.length) {
+        body.innerHTML = '<tr><td colspan="5" class="empty-state">Chưa có bản ghi audit phù hợp.</td></tr>';
+        return;
+      }
+      var html = '';
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        var rKey = (r.ts || '') + '|' + (r.tool || '') + '|' + i;
+        var argsText = r.args != null ? (typeof r.args === 'string' ? r.args : JSON.stringify(r.args)) : '';
+        html += '<tr>';
+        html += '<td class="mono-sm">' + escapeHtml(formatTime(r.ts)) + '</td>';
+        html += '<td class="mono-sm"><strong>' + escapeHtml(r.tool || '?') + '</strong></td>';
+        html += '<td>' + (r.ok ? '<span class="badge badge-ok">OK</span>' : '<span class="badge badge-danger">Lỗi</span>') + '</td>';
+        html += '<td class="mono-sm">' + escapeHtml(String(r.durationMs != null ? r.durationMs : 0)) + '</td>';
+        html += '<td>';
+        if (r.error) html += '<div class="err-inline">' + escapeHtml(r.error) + '</div>';
+        if (argsText) {
+          html += '<details data-audit-key="' + escapeHtml(rKey) + '"' + (openAuditRows.has(rKey) ? ' open' : '') + '><summary>Tham số</summary><div class="mono-sm">' + escapeHtml(argsText) + '</div></details>';
+        }
+        html += '</td></tr>';
+      }
+      body.innerHTML = html;
+      var dets = body.querySelectorAll('[data-audit-key]');
+      for (var d = 0; d < dets.length; d++) {
+        dets[d].addEventListener('toggle', function () {
+          var k = this.getAttribute('data-audit-key');
+          if (this.open) openAuditRows.add(k);
+          else openAuditRows.delete(k);
+        });
+      }
+    } else {
+      var lSig = sLogs.length + '|' + (sLogs.length ? sLogs[sLogs.length - 1] : '');
+      if (lSig === lastServerLogSig) return;
+      lastServerLogSig = lSig;
+      var term = el('serverLogTerminal');
+      if (!sLogs.length) {
+        term.innerHTML = '<div class="muted-text">(Chưa có log server)</div>';
+        return;
+      }
+      var lHtml = '';
+      for (var s = 0; s < sLogs.length; s++) {
+        var line = String(sLogs[s]);
+        var cls = 'log-line';
+        if (/(error|fail|exception|lỗi|fatal|err\b)/i.test(line)) cls += ' err';
+        else if (/(warn|cảnh báo)/i.test(line)) cls += ' warn';
+        else if (/(listening|connected|registered|ready|sẵn sàng)/i.test(line)) cls += ' ok';
+        lHtml += '<div class="' + cls + '">' + escapeHtml(line) + '</div>';
+      }
+      term.innerHTML = lHtml;
+      if (el('chkAutoScroll').checked) term.scrollTop = term.scrollHeight;
+    }
+  }
+
+  // ── Settings Drawer ─────────────────────────────────────────────────
+  function renderSettingsQuick() {
+    if (!state) return;
+    if (typeof state.autostartEnabled === 'boolean') el('optAutostartEnabled').checked = state.autostartEnabled;
+    if (typeof state.autostartServer === 'boolean') el('optAutostartServer').checked = state.autostartServer;
+  }
+
+  function renderLocalMcpTab() {
+    var run = (state && state.running) || {};
+    var cfg = (state && state.config) || {};
+    var serverUp = Boolean(run.server);
+    var serverStarting = Boolean(run.starting);
+    var port = cfg.port || 8123;
+    var localUrl = 'http://127.0.0.1:' + port + '/mcp';
+
+    var dashBtn = el('btnOpenDashboard');
+    if (serverUp) {
+      dashBtn.classList.remove('hidden');
+      dashBtn.setAttribute('href', 'http://127.0.0.1:' + encodeURIComponent(String(port)) + '/dashboard');
+    } else {
+      dashBtn.classList.add('hidden');
+    }
+
+    var ms = el('miniServerVal');
+    if (serverUp) { ms.textContent = 'Đang chạy'; ms.className = 'stat-mini-val ok'; }
+    else if (serverStarting) { ms.textContent = 'Đang khởi động...'; ms.className = 'stat-mini-val warn'; }
+    else { ms.textContent = 'Đang dừng'; ms.className = 'stat-mini-val off'; }
+    el('miniServerSub').textContent = '127.0.0.1:' + port;
+
+    var msh = el('miniShellVal');
+    msh.textContent = cfg.shellEnabled ? 'Shell Bật' : 'Shell Tắt';
+    msh.className = 'stat-mini-val ' + (cfg.shellEnabled ? 'warn' : 'ok');
+
+    var hasProject = Boolean(getActiveProject());
+    el('btnStartServer').disabled = busyAction || serverUp || serverStarting || !hasProject;
+    el('btnStopServer').disabled = busyAction || (!serverUp && !serverStarting);
+    el('btnRestartServer').disabled = busyAction || (!serverUp && !serverStarting);
+
+    el('btnToggleKeys').textContent = showKeys ? 'Ẩn khóa' : 'Hiện khóa';
+    el('localMcpUrlBox').textContent = localUrl;
+    el('bearerKeyBox').textContent = cfg.apiKey ? maskSecret(cfg.apiKey) : '(Chưa có khóa)';
+
+    var guideSig = [localUrl, cfg.apiKey || '', showKeys].join('|');
+    if (guideSig !== lastGuidesSig) {
+      lastGuidesSig = guideSig;
+      renderGuides(localUrl);
+    }
+  }
+
+  function renderGuides(localUrl) {
+    var container = el('guidesContainer');
+    var apiKey = (state && state.config && state.config.apiKey) ? state.config.apiKey : '<MCP_API_KEY>';
+    var displayKey = showKeys ? apiKey : maskSecret(apiKey);
+
+    var mcpServersObj = function (k) {
+      return JSON.stringify({
+        mcpServers: {
+          'ai-handoff': {
+            url: localUrl,
+            headers: { Authorization: 'Bearer ' + k }
+          }
+        }
+      }, null, 2);
+    };
+    var vscodeObj = function (k) {
+      return JSON.stringify({
+        servers: {
+          'ai-handoff': {
+            type: 'http',
+            url: localUrl,
+            headers: { Authorization: 'Bearer ' + k }
+          }
+        }
+      }, null, 2);
+    };
+
+    var guides = [
+      { id: 'claude-desktop', title: 'Claude Desktop', badge: 'JSON', steps: ['Mở Settings → Developer → Edit Config (claude_desktop_config.json).', 'Dán đoạn cấu hình cố định bên dưới và khởi động lại Claude Desktop.'], disp: mcpServersObj(displayKey), copy: mcpServersObj(apiKey) },
+      { id: 'cursor', title: 'Cursor', badge: 'JSON', steps: ['Dán vào .cursor/mcp.json (hoặc Settings → MCP → Add new global MCP server).'], disp: mcpServersObj(displayKey), copy: mcpServersObj(apiKey) },
+      { id: 'vscode', title: 'VS Code', badge: 'JSON', steps: ['Dán vào .vscode/mcp.json trong dự án hoặc User Settings.'], disp: vscodeObj(displayKey), copy: vscodeObj(apiKey) },
+      { id: 'antigravity', title: 'Antigravity', badge: 'JSON', steps: ['Dán vào mcp_config.json của Antigravity và làm mới danh sách MCP.'], disp: mcpServersObj(displayKey), copy: mcpServersObj(apiKey) }
+    ];
+
+    var html = '';
+    for (var i = 0; i < guides.length; i++) {
+      var g = guides[i];
+      html += '<details class="guide-card"><summary><span>' + escapeHtml(g.title) + '</span><span class="badge">' + escapeHtml(g.badge) + '</span></summary>';
+      html += '<div class="guide-body"><ol>';
+      for (var s = 0; s < g.steps.length; s++) html += '<li>' + escapeHtml(g.steps[s]) + '</li>';
+      html += '</ol><div class="code-snippet">' + escapeHtml(g.disp) + '</div>';
+      html += '<div class="btn-row spacer-top-sm"><button type="button" class="btn btn-xs" data-copy-guide="' + escapeHtml(g.id) + '">Sao chép JSON</button></div>';
+      html += '</div></details>';
+    }
+    container.innerHTML = html;
+
+    var btns = container.querySelectorAll('[data-copy-guide]');
+    for (var b = 0; b < btns.length; b++) {
+      btns[b].addEventListener('click', function () {
+        var gid = this.getAttribute('data-copy-guide');
+        for (var k = 0; k < guides.length; k++) {
+          if (guides[k].id === gid) {
+            copyText(guides[k].copy, 'JSON cấu hình ' + guides[k].title);
+            break;
+          }
+        }
+      });
+    }
+  }
+
+  function setSettingsDirty(dirty) {
+    settingsDirty = Boolean(dirty);
+    el('settingsDirtyBadge').classList.toggle('hidden', !settingsDirty);
+    el('btnResetSettings').classList.toggle('hidden', !settingsDirty);
+    el('topDirtyDot').classList.toggle('hidden', !settingsDirty);
+    el('tabDirtyDot').classList.toggle('hidden', !settingsDirty);
+  }
+
+  function computeConfigSig() {
+    if (!state || !state.config) return '';
+    var c = state.config;
+    return JSON.stringify([c.port, c.deniedPaths || [], Boolean(c.shellEnabled), c.commandTimeout, c.maxOutput, state.envFile || '']);
+  }
+
+  function syncSettingsDraftFromState() {
+    if (!state || !state.config) return;
+    var cfg = state.config;
+    settingsDraft.deniedPaths = Array.isArray(cfg.deniedPaths) ? cfg.deniedPaths.slice() : [];
+    if (state.envFile) {
+      var ek = normPathKey(state.envFile);
+      if (!settingsDraft.deniedPaths.some(function (p) { return normPathKey(p) === ek; })) {
+        settingsDraft.deniedPaths.unshift(state.envFile);
+      }
+    }
+    settingsDraft.shellEnabled = Boolean(cfg.shellEnabled);
+    settingsDraft.port = cfg.port || 8123;
+    settingsDraft.commandTimeout = cfg.commandTimeout || 30000;
+    settingsDraft.maxOutput = cfg.maxOutput || 1048576;
+    settingsInitialized = true;
+    setSettingsDirty(false);
+    renderSettingsInputs();
+  }
+
+  function renderSettingsInputs() {
+    el('optShellEnabled').checked = Boolean(settingsDraft.shellEnabled);
+    el('optPort').value = settingsDraft.port;
+    el('optCommandTimeout').value = settingsDraft.commandTimeout;
+    el('optMaxOutput').value = settingsDraft.maxOutput;
+    el('envFileHint').textContent = 'File: ' + ((state && state.envFile) ? state.envFile : '.env');
+    renderDeniedList();
+  }
+
+  function buildDeniedItems() {
+    var map = new Map();
+    var order = [];
+    function upsert(p, label, locked) {
+      var clean = String(p || '').trim();
+      if (!clean) return;
+      var k = normPathKey(clean);
+      if (!map.has(k)) {
+        map.set(k, { path: clean, label: label || '', locked: Boolean(locked) });
+        order.push(k);
+      } else {
+        var cur = map.get(k);
+        if (!cur.label && label) cur.label = label;
+        if (locked) cur.locked = true;
+      }
+    }
+    if (state && state.envFile) upsert(state.envFile, 'File .env (bắt buộc khóa)', true);
+    var det = (state && Array.isArray(state.detectedSensitive)) ? state.detectedSensitive : [];
+    det.forEach(function (it) { upsert(it.path, it.label, it.locked); });
+    settingsDraft.deniedPaths.forEach(function (p) { upsert(p, '', false); });
+    settingsDraft.extraDeniedPaths.forEach(function (p) { upsert(p, 'Vừa thêm', false); });
+
+    var selKeys = new Set(settingsDraft.deniedPaths.map(normPathKey));
+    return order.map(function (k) {
+      var item = map.get(k);
+      return { path: item.path, label: item.label, locked: item.locked, checked: item.locked || selKeys.has(k) };
+    });
+  }
+
+  function renderDeniedList() {
+    var items = buildDeniedItems();
+    var deniedEl = el('deniedPathsList');
+    if (!items.length) {
+      deniedEl.innerHTML = '<div class="empty-state">Chưa có đường dẫn bị chặn.</div>';
+      return;
+    }
+    var html = '';
+    for (var j = 0; j < items.length; j++) {
+      var di = items[j];
+      html += '<label class="path-item' + (di.locked ? ' locked' : '') + '">';
+      html += '<input type="checkbox" data-denied-idx="' + j + '"' + (di.checked ? ' checked' : '') + (di.locked ? ' disabled' : '') + ' />';
+      html += '<div class="path-info"><div class="path-main">' + escapeHtml(di.path) + '</div><div class="path-sub">';
+      if (di.label) html += '<span>' + escapeHtml(di.label) + '</span>';
+      if (di.locked) html += '<span class="badge badge-lock">Khóa cứng</span>';
+      html += '</div></div></label>';
+    }
+    deniedEl.innerHTML = html;
+    var checks = deniedEl.querySelectorAll('[data-denied-idx]');
+    for (var dc = 0; dc < checks.length; dc++) {
+      checks[dc].addEventListener('change', function () {
+        var target = items[parseInt(this.getAttribute('data-denied-idx'), 10)];
+        if (target && !target.locked) {
+          var k = normPathKey(target.path);
+          settingsDraft.deniedPaths = settingsDraft.deniedPaths.filter(function (x) { return normPathKey(x) !== k; });
+          if (this.checked) settingsDraft.deniedPaths.push(target.path);
+          setSettingsDirty(true);
+        }
+      });
+    }
+  }
+
+  function addDeniedPath(rawPath) {
+    var p = String(rawPath || '').trim();
+    if (!p) return;
+    var k = normPathKey(p);
+    if (!settingsDraft.extraDeniedPaths.some(function (x) { return normPathKey(x) === k; })) {
+      settingsDraft.extraDeniedPaths.push(p);
+    }
+    if (!settingsDraft.deniedPaths.some(function (x) { return normPathKey(x) === k; })) {
+      settingsDraft.deniedPaths.push(p);
+    }
+    setSettingsDirty(true);
+    renderDeniedList();
+    showToast('Đã thêm đường dẫn khóa (bấm Lưu cấu hình để áp dụng)', 'ok');
+  }
+
+  // ── Pipeline CLI Tab ────────────────────────────────────────────────
+  function renderPipelineStepsEditor() {
+    var listEl = el('plStepsList');
+    if (!pipelineDraft.steps.length) {
+      listEl.innerHTML = '<div class="empty-state">Chưa có bước nào.</div>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < pipelineDraft.steps.length; i++) {
+      var st = pipelineDraft.steps[i];
+      html += '<div class="pl-step-row">';
+      html += '<span class="pl-step-num">' + (i + 1) + '</span>';
+      html += '<select class="select select-pl-ai" data-pl-ai="' + i + '">';
+      html += '<option value="claude"' + (st.ai === 'claude' ? ' selected' : '') + '>claude</option>';
+      html += '<option value="codex"' + (st.ai === 'codex' ? ' selected' : '') + '>codex</option>';
+      html += '<option value="gemini"' + (st.ai === 'gemini' ? ' selected' : '') + '>gemini</option>';
+      html += '</select>';
+      html += '<input type="text" class="input flex-1" data-pl-inst="' + i + '" value="' + escapeHtml(st.instruction || '') + '" placeholder="Hướng dẫn cho bước này..." />';
+      html += '<button type="button" class="btn btn-xs btn-ghost" data-pl-up="' + i + '"' + (i === 0 ? ' disabled' : '') + '>↑</button>';
+      html += '<button type="button" class="btn btn-xs btn-ghost" data-pl-down="' + i + '"' + (i === pipelineDraft.steps.length - 1 ? ' disabled' : '') + '>↓</button>';
+      html += '<button type="button" class="btn btn-xs btn-danger" data-pl-del="' + i + '"' + (pipelineDraft.steps.length <= 1 ? ' disabled' : '') + '>×</button>';
+      html += '</div>';
+    }
+    listEl.innerHTML = html;
+
+    var aiSel = listEl.querySelectorAll('[data-pl-ai]');
+    for (var a = 0; a < aiSel.length; a++) {
+      aiSel[a].addEventListener('change', function () {
+        var idx = parseInt(this.getAttribute('data-pl-ai'), 10);
+        if (pipelineDraft.steps[idx]) pipelineDraft.steps[idx].ai = this.value;
+      });
+    }
+    var instIn = listEl.querySelectorAll('[data-pl-inst]');
+    for (var k = 0; k < instIn.length; k++) {
+      instIn[k].addEventListener('input', function () {
+        var idx = parseInt(this.getAttribute('data-pl-inst'), 10);
+        if (pipelineDraft.steps[idx]) pipelineDraft.steps[idx].instruction = this.value;
+      });
+    }
+    var upB = listEl.querySelectorAll('[data-pl-up]');
+    for (var u = 0; u < upB.length; u++) {
+      upB[u].addEventListener('click', function () {
+        var idx = parseInt(this.getAttribute('data-pl-up'), 10);
+        if (idx > 0) {
+          var tmp = pipelineDraft.steps[idx - 1];
+          pipelineDraft.steps[idx - 1] = pipelineDraft.steps[idx];
+          pipelineDraft.steps[idx] = tmp;
+          renderPipelineStepsEditor();
+        }
+      });
+    }
+    var dnB = listEl.querySelectorAll('[data-pl-down]');
+    for (var d = 0; d < dnB.length; d++) {
+      dnB[d].addEventListener('click', function () {
+        var idx = parseInt(this.getAttribute('data-pl-down'), 10);
+        if (idx < pipelineDraft.steps.length - 1) {
+          var tmp = pipelineDraft.steps[idx + 1];
+          pipelineDraft.steps[idx + 1] = pipelineDraft.steps[idx];
+          pipelineDraft.steps[idx] = tmp;
+          renderPipelineStepsEditor();
+        }
+      });
+    }
+    var delB = listEl.querySelectorAll('[data-pl-del]');
+    for (var r = 0; r < delB.length; r++) {
+      delB[r].addEventListener('click', function () {
+        var idx = parseInt(this.getAttribute('data-pl-del'), 10);
+        if (pipelineDraft.steps.length > 1) {
+          pipelineDraft.steps.splice(idx, 1);
+          renderPipelineStepsEditor();
+        }
+      });
+    }
+  }
+
+  function pipelineStatusBadge(status) {
+    var s = String(status || 'idle').toLowerCase();
+    if (s === 'running') return { text: 'Đang chạy', cls: 'badge badge-info' };
+    if (s === 'done') return { text: 'Hoàn thành', cls: 'badge badge-ok' };
+    if (s === 'failed') return { text: 'Thất bại', cls: 'badge badge-danger' };
+    if (s === 'cancelled') return { text: 'Đã dừng', cls: 'badge badge-warn' };
+    if (s === 'pending') return { text: 'Chờ', cls: 'badge' };
+    return { text: 'Sẵn sàng', cls: 'badge' };
+  }
+
+  function renderPipelineTab() {
+    if (!state) return;
+    var pl = (state.cli && state.cli.pipeline) ? state.cli.pipeline : { status: 'idle', steps: [], logs: [] };
+    var isRunning = pl.status === 'running';
+    el('tabPipelineBadge').classList.toggle('hidden', !isRunning);
+
+    if (!plFormInitialized) {
+      plFormInitialized = true;
+      renderPipelineStepsEditor();
+    }
+    var active = getActiveProject();
+    if (!plWorkingDirInitialized && active) {
+      plWorkingDirInitialized = true;
+      el('plWorkingDir').value = active;
+    }
+
+    var sb = pipelineStatusBadge(pl.status);
+    var badge = el('plStatusBadge');
+    badge.textContent = sb.text;
+    badge.className = sb.cls;
+
+    el('btnPipelineStart').disabled = plBusy || isRunning;
+    el('btnPipelineStop').disabled = !isRunning;
+    el('btnPipelineClear').disabled = plBusy || isRunning;
+
+    if (pl.error) {
+      el('plErrorBanner').classList.remove('hidden');
+      el('plErrorText').textContent = pl.error;
+    } else {
+      el('plErrorBanner').classList.add('hidden');
+    }
+
+    var steps = Array.isArray(pl.steps) ? pl.steps : [];
+    var total = pl.totalSteps || steps.length;
+    var doneCount = steps.filter(function (s) { return s.status === 'done'; }).length;
+    el('plProgressFill').style.width = (total > 0 ? Math.round((doneCount / total) * 100) : 0) + '%';
+    el('plRunMeta').textContent = pl.runId ? (pl.runId + ' · ' + doneCount + '/' + total + ' bước xong') : 'Chưa có lượt chạy nào.';
+
+    var pSig = JSON.stringify(steps.map(function (s) { return [s.index, s.ai, s.status, s.taskId, s.exitCode]; }));
+    if (pSig !== lastPlProgressSig) {
+      lastPlProgressSig = pSig;
+      var cEl = el('plProgressCards');
+      if (!steps.length) {
+        cEl.innerHTML = '<div class="empty-state span-full">Chưa có bước nào đang chạy.</div>';
+      } else {
+        var cHtml = '';
+        for (var p = 0; p < steps.length; p++) {
+          var st = steps[p];
+          var stb = pipelineStatusBadge(st.status);
+          cHtml += '<div class="pl-pcard ' + escapeHtml(st.status || 'pending') + '">';
+          cHtml += '<div class="pl-pcard-head"><strong>#' + escapeHtml(String(st.index)) + ' <span class="ai-tag ' + escapeHtml(st.ai) + '">' + escapeHtml(st.ai) + '</span></strong><span class="' + stb.cls + '">' + escapeHtml(stb.text) + '</span></div>';
+          if (st.instruction) cHtml += '<div class="muted-text">' + escapeHtml(st.instruction) + '</div>';
+          cHtml += '</div>';
+        }
+        cEl.innerHTML = cHtml;
+      }
+    }
+
+    var logs = Array.isArray(pl.logs) ? pl.logs : [];
+    var lSig = logs.length + '|' + (logs.length ? logs[logs.length - 1] : '');
+    if (lSig !== lastPlLogSig) {
+      lastPlLogSig = lSig;
+      var term = el('plLogTerminal');
+      if (!logs.length) {
+        term.innerHTML = '<div class="muted-text">(Chưa có log pipeline)</div>';
+      } else {
+        var lHtml = '';
+        for (var l = 0; l < logs.length; l++) {
+          var line = String(logs[l]);
+          var cls = 'log-line';
+          if (/(\[ERROR\]|\[stderr\]|error|fail|lỗi|fatal|quá thời gian)/i.test(line)) cls += ' err';
+          else if (/(\[STOP\]|warn|cảnh báo|hủy)/i.test(line)) cls += ' warn';
+          else if (/(\[DONE\]|\[START\]|hoàn thành)/i.test(line)) cls += ' ok';
+          lHtml += '<div class="' + cls + '">' + escapeHtml(line) + '</div>';
+        }
+        term.innerHTML = lHtml;
+        if (el('chkPlAutoScroll').checked) term.scrollTop = term.scrollHeight;
+      }
+    }
+  }
+
+  function renderAll() {
+    if (!state) return;
+    if (Array.isArray(state.fallbackOrder) && Date.now() > channelModeLockedUntil) {
+      channelMode = state.fallbackOrder[0] === 'cli' ? 'direct-cli' : 'app-cli';
+    }
+    renderProjectGate();
+    renderTopBar();
+    renderContextSection();
+    renderAiCards(false);
+    syncModeChips();
+    syncChannelModeControls();
+    syncSubmitButton();
+    renderSwitchResult();
+    renderRecentHistory();
+
+    renderAuditDrawer();
+    renderSettingsQuick();
+    renderLocalMcpTab();
+    var cfgSig = computeConfigSig();
+    if (!settingsInitialized || (!settingsDirty && cfgSig !== lastConfigSig)) {
+      lastConfigSig = cfgSig;
+      syncSettingsDraftFromState();
+    }
+    renderPipelineTab();
+  }
+
+  // ── Actions ─────────────────────────────────────────────────────────
+  async function pickAndSelectProject(fromGate) {
+    if (pickingProject) return;
+    pickingProject = true;
+    var gateErr = el('gateErrorBox');
+    if (fromGate) gateErr.classList.add('hidden');
+    var gateBtn = el('btnGatePickProject');
+    if (fromGate) {
+      gateBtn.disabled = true;
+      gateBtn.textContent = '⏳ Đang mở hộp thoại...';
+    }
+    try {
+      var pickRes = await apiPost('/api/pick-folder', {});
+      if (pickRes.cancelled || !pickRes.path) return;
+      if (fromGate) gateBtn.textContent = '⏳ Đang thiết lập dự án...';
+      var selRes = await apiPost('/api/project/select', { path: pickRes.path });
+      if (selRes && selRes.projectContext && state) {
+        state.projectContext = selRes.projectContext;
+      }
+      plWorkingDirInitialized = false;
+      el('plWorkingDir').value = selRes.activeProject || pickRes.path;
+      lastContextSig = '';
+      showToast('Đã mở dự án: ' + baseName(selRes.activeProject || pickRes.path), 'ok');
+      await fetchState();
+    } catch (e) {
+      var msg = (e && e.message) ? e.message : 'Không thể chọn thư mục này.';
+      if (fromGate) {
+        gateErr.textContent = '⚠ ' + msg;
+        gateErr.classList.remove('hidden');
+      } else {
+        showToast(msg, 'err');
+      }
+    } finally {
+      pickingProject = false;
+      gateBtn.disabled = false;
+      gateBtn.textContent = '📁 Chọn thư mục dự án';
+    }
+  }
+
+  async function refreshContext() {
+    if (refreshingContext) return;
+    refreshingContext = true;
+    var btn = el('btnRefreshContext');
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang quét...';
+    try {
+      var res = await apiPost('/api/context/refresh', { workingDir: getActiveProject() });
+      if (res && res.projectContext) {
+        if (!state) state = {};
+        state.projectContext = res.projectContext;
+        renderContextSection();
+      }
+      showToast('Đã quét lại dự án', 'ok');
+    } catch (e) {
+      showToast('Không quét được dự án: ' + (e.message || e), 'err');
+    } finally {
+      refreshingContext = false;
+      btn.disabled = false;
+      btn.textContent = '🔄 Quét lại';
+    }
+  }
+
+  function setChannelMode(nextMode) {
+    channelMode = nextMode === 'direct-cli' ? 'direct-cli' : 'app-cli';
+    channelModeLockedUntil = Date.now() + 3000;
+    syncChannelModeControls();
+    var orderToSave = channelMode === 'direct-cli' ? ['cli', 'app'] : ['app', 'cli'];
+    apiPost('/api/fallback-order', { order: orderToSave }).then(function () {
+      showToast(
+        channelMode === 'direct-cli'
+          ? 'Đã chuyển sang ưu tiên Chạy thẳng CLI'
+          : 'Đã chuyển sang ưu tiên App → CLI',
+        'ok'
+      );
+    }).catch(function (e) {
+      showToast('Không lưu được ưu tiên kênh: ' + (e.message || e), 'err');
+    });
+  }
+
+  async function submitHandoff() {
+    if (switchingTarget) return;
+    var target = normalizeAiId(selectedTargetAi) || 'claude';
+    switchingTarget = target;
+    syncSubmitButton();
+
+    var instruction = el('instructionInput').value.trim();
+    var order = channelMode === 'direct-cli' ? ['cli'] : ['app', 'cli'];
+
+    try {
+      var res = await apiPost('/api/handoff/switch', {
+        targetAi: target,
+        mode: selectedMode,
+        instruction: instruction,
+        imagePaths: attachedImages.slice(),
+        order: order
+      });
+      lastSwitchResult = Object.assign({ targetAi: target }, res);
+      lastPromptText = res.prompt || '';
+      waitingCliRun = res.usedChannel === 'cli';
+      renderSwitchResult();
+      showToast(res.message || ('Đã chuyển sang ' + aiDisplayName(target)), res.ok === false ? 'err' : 'ok');
+      await fetchState();
+    } catch (e) {
+      lastSwitchResult = { ok: false, targetAi: target, message: 'Lỗi chuyển AI: ' + (e.message || e), attempts: [] };
+      renderSwitchResult();
+      showToast('Chuyển AI thất bại: ' + (e.message || e), 'err');
+    } finally {
+      switchingTarget = null;
+      syncSubmitButton();
+    }
+  }
+
+  async function runServerAction(fn, okMsg) {
+    if (busyAction) return;
+    busyAction = true;
+    renderLocalMcpTab();
+    try {
+      await fn();
+      if (okMsg) showToast(okMsg, 'ok');
+      await fetchState();
+    } catch (e) {
+      showToast(e.message || 'Thao tác thất bại', 'err');
+      await fetchState();
+    } finally {
+      busyAction = false;
+      if (state) renderLocalMcpTab();
+    }
+  }
+
+  async function saveConfig(restart) {
+    var port = parseInt(el('optPort').value, 10);
+    var timeout = parseInt(el('optCommandTimeout').value, 10);
+    var maxOutput = parseInt(el('optMaxOutput').value, 10);
+    if (!Number.isFinite(port) || port < 1 || port > 65535) { showToast('PORT phải từ 1–65535', 'warn'); return; }
+    if (!Number.isFinite(timeout) || timeout < 1000) { showToast('Timeout phải >= 1000 ms', 'warn'); return; }
+    if (!Number.isFinite(maxOutput) || maxOutput < 1024) { showToast('MaxOutput phải >= 1024 bytes', 'warn'); return; }
+
+    var active = getActiveProject();
+    var payload = {
+      port: port,
+      allowedRoots: active ? [active] : ((state && state.config && Array.isArray(state.config.allowedRoots)) ? state.config.allowedRoots : []),
+      deniedPaths: settingsDraft.deniedPaths.slice(),
+      shellEnabled: Boolean(el('optShellEnabled').checked),
+      autostartServer: Boolean(el('optAutostartServer').checked),
+      commandTimeout: timeout,
+      maxOutput: maxOutput,
+      restart: Boolean(restart)
+    };
+
+    try {
+      await apiPost('/api/config', payload);
+      settingsDraft.extraDeniedPaths = [];
+      showToast(restart ? 'Đã lưu cấu hình và khởi động lại Local MCP' : 'Đã lưu cấu hình', 'ok');
+      await fetchState();
+      syncSettingsDraftFromState();
+    } catch (e) {
+      showToast('Lưu cấu hình thất bại: ' + (e.message || e), 'err');
+    }
+  }
+
+  function openAuditDrawer(tab) {
+    auditDrawerOpen = true;
+    el('auditBackdrop').classList.add('open');
+    if (tab) switchAuditTab(tab);
+    renderAuditDrawer();
+  }
+
+  function closeAuditDrawer() {
+    auditDrawerOpen = false;
+    el('auditBackdrop').classList.remove('open');
+  }
+
+  function switchAuditTab(tab) {
+    activeAuditTab = tab === 'server' ? 'server' : 'audit';
+    var tabs = document.querySelectorAll('[data-audit-tab]');
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].classList.toggle('active', tabs[i].getAttribute('data-audit-tab') === activeAuditTab);
+    }
+    el('auditPanel-audit').classList.toggle('active', activeAuditTab === 'audit');
+    el('auditPanel-server').classList.toggle('active', activeAuditTab === 'server');
+    renderAuditDrawer();
+  }
+
+  function openSettingsDrawer(tab) {
+    settingsDrawerOpen = true;
+    el('settingsBackdrop').classList.add('open');
+    if (tab) switchSettingsTab(tab);
+  }
+
+  function closeSettingsDrawer() {
+    settingsDrawerOpen = false;
+    el('settingsBackdrop').classList.remove('open');
+  }
+
+  function switchSettingsTab(tab) {
+    activeSettingsTab = tab;
+    var tabs = document.querySelectorAll('[data-drawer-tab]');
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].classList.toggle('active', tabs[i].getAttribute('data-drawer-tab') === tab);
+    }
+    el('tabPanel-local-mcp').classList.toggle('active', tab === 'local-mcp');
+    el('tabPanel-security').classList.toggle('active', tab === 'security');
+    el('tabPanel-pipeline').classList.toggle('active', tab === 'pipeline');
+    if (tab === 'pipeline') renderPipelineTab();
+  }
+
+  function openRegenKeysModal() {
+    openModal({
+      title: 'Đổi Bearer Key mới?',
+      bodyHtml: '<p>Bearer Key cũ sẽ hết hiệu lực ngay và Local MCP Server sẽ khởi động lại. Bạn sẽ cần cập nhật lại Bearer Key trong file JSON của Claude Desktop / Cursor / VS Code / Antigravity.</p>',
+      confirmText: 'Đổi khóa ngay',
+      confirmClass: 'btn-amber',
+      onConfirm: function () {
+        runServerAction(function () { return apiPost('/api/keys/regenerate', {}); }, 'Đã tạo Bearer Key mới');
+        return true;
+      }
+    });
+  }
+
+  function openQuitModal() {
+    openModal({
+      title: 'Tắt hẳn App & Server?',
+      bodyHtml: '<p>Ứng dụng sẽ dừng Local MCP Server và thoát hẳn khỏi khay hệ thống.</p>',
+      confirmText: 'Tắt hẳn ngay',
+      confirmClass: 'btn-danger',
+      onConfirm: function () {
+        isQuitting = true;
+        if (pollTimer) clearInterval(pollTimer);
+        apiPost('/api/quit', {}).then(function () {
+          el('quitOverlay').classList.add('open');
+        }).catch(function () {
+          el('quitOverlay').classList.add('open');
+        });
+        return true;
+      }
+    });
+  }
+
+  function applyPipelinePreset(key) {
+    if (key === 'claude-codex') {
+      pipelineDraft.steps = [
+        { ai: 'claude', instruction: 'Đọc cấu trúc dự án, phân tích yêu cầu và lập kế hoạch.' },
+        { ai: 'codex', instruction: 'Triển khai thay đổi code và chạy kiểm thử.' }
+      ];
+    } else if (key === 'claude-codex-gemini') {
+      pipelineDraft.steps = [
+        { ai: 'claude', instruction: 'Phân tích yêu cầu và thiết kế kế hoạch.' },
+        { ai: 'codex', instruction: 'Triển khai thay đổi code và chạy test.' },
+        { ai: 'gemini', instruction: 'Review chất lượng, bảo mật và tổng hợp kết quả.' }
+      ];
+    } else {
+      pipelineDraft.steps = [
+        { ai: 'gemini', instruction: 'Khảo sát codebase và đề xuất phương án.' },
+        { ai: 'claude', instruction: 'Chốt thiết kế chi tiết và cảnh báo rủi ro.' },
+        { ai: 'codex', instruction: 'Triển khai thay đổi và chạy test.' }
+      ];
+    }
+    renderPipelineStepsEditor();
+    showToast('Đã áp dụng mẫu ' + key, 'ok');
+  }
+
+  function bindEvents() {
+    // Gate & project change
+    el('btnGatePickProject').addEventListener('click', function () { pickAndSelectProject(true); });
+    el('btnTopChangeProject').addEventListener('click', function () { pickAndSelectProject(false); });
+    el('btnSecChangeProject').addEventListener('click', function () { pickAndSelectProject(false); });
+
+    // Top bar drawers
+    el('btnOpenAudit').addEventListener('click', function () { openAuditDrawer(); });
+    el('btnCloseAudit').addEventListener('click', closeAuditDrawer);
+    el('auditBackdrop').addEventListener('click', function (ev) { if (ev.target === this) closeAuditDrawer(); });
+
+    el('btnOpenSettings').addEventListener('click', function () { openSettingsDrawer(); });
+    el('btnCloseSettings').addEventListener('click', closeSettingsDrawer);
+    el('settingsBackdrop').addEventListener('click', function (ev) { if (ev.target === this) closeSettingsDrawer(); });
+
+    // Section 1
+    el('btnRefreshContext').addEventListener('click', refreshContext);
+
+    // Section 2
+    var mBtns = document.querySelectorAll('[data-mode]');
+    for (var m = 0; m < mBtns.length; m++) {
+      mBtns[m].addEventListener('click', function () {
+        var mode = this.getAttribute('data-mode');
+        selectedMode = mode;
+        syncModeChips();
+        var box = el('instructionInput');
+        if (!box.value.trim() || box.value.trim() === MODE_PRESETS.review || box.value.trim() === MODE_PRESETS.continue || box.value.trim() === MODE_PRESETS.improve) {
+          box.value = MODE_PRESETS[mode] || '';
+        }
+        box.focus();
+      });
+    }
+
+    el('btnPickImages').addEventListener('click', function () {
+      apiPost('/api/pick-images', {}).then(function (res) {
+        if (res.cancelled || !Array.isArray(res.paths)) return;
+        for (var k = 0; k < res.paths.length; k++) {
+          var pth = res.paths[k];
+          if (pth && !attachedImages.some(function (x) { return normPathKey(x) === normPathKey(pth); })) {
+            attachedImages.push(pth);
+          }
+        }
+        renderAttachedImages();
+      }).catch(function (e) {
+        showToast('Không mở được hộp thoại chọn ảnh: ' + (e.message || e), 'err');
+      });
+    });
+
+    var chBtns = document.querySelectorAll('[data-channel-mode]');
+    for (var c = 0; c < chBtns.length; c++) {
+      chBtns[c].addEventListener('click', function () {
+        setChannelMode(this.getAttribute('data-channel-mode'));
+      });
+    }
+
+    el('btnSwitchSubmit').addEventListener('click', submitHandoff);
+    el('btnCopyLastPrompt').addEventListener('click', function () { copyText(lastPromptText, 'lời nhắn bàn giao'); });
+    el('btnStopLiveCli').addEventListener('click', function () {
+      apiPost('/api/pipeline/stop', {}).then(function () {
+        showToast('Đã gửi lệnh dừng CLI', 'warn');
+        return fetchState();
+      }).catch(function (e) {
+        showToast('Dừng CLI thất bại: ' + (e.message || e), 'err');
+      });
+    });
+
+    // Audit drawer
+    var aTabs = document.querySelectorAll('[data-audit-tab]');
+    for (var at = 0; at < aTabs.length; at++) {
+      aTabs[at].addEventListener('click', function () { switchAuditTab(this.getAttribute('data-audit-tab')); });
+    }
+    el('auditFilterInput').addEventListener('input', renderAuditDrawer);
+    el('auditStatusFilter').addEventListener('change', renderAuditDrawer);
+    el('btnCopyServerLogs').addEventListener('click', function () {
+      var lines = (state && state.logs && Array.isArray(state.logs.server)) ? state.logs.server : [];
+      copyText(lines.join('\n'), 'Server Log');
+    });
+
+    // Settings quick toggles & actions
+    el('optAutostartEnabled').addEventListener('change', function () {
+      var desired = this.checked;
+      var self = this;
+      apiPost('/api/autostart', { enabled: desired }).then(function (res) {
+        self.checked = Boolean(res.autostartEnabled);
+        showToast(self.checked ? 'Đã bật khởi động cùng Windows' : 'Đã tắt khởi động cùng Windows', 'ok');
+      }).catch(function (e) {
+        self.checked = !desired;
+        showToast('Không cập nhật được Startup Windows: ' + (e.message || e), 'err');
+      });
+    });
+
+    el('optAutostartServer').addEventListener('change', function () {
+      var desired = this.checked;
+      var self = this;
+      apiPost('/api/config', { autostartServer: desired }).then(function () {
+        showToast(desired ? 'Sẽ tự bật Local MCP khi mở app' : 'Sẽ không tự bật Local MCP khi mở app', 'ok');
+        return fetchState();
+      }).catch(function (e) {
+        self.checked = !desired;
+        showToast('Lưu cài đặt thất bại: ' + (e.message || e), 'err');
+      });
+    });
+
+    el('btnRefreshChannels').addEventListener('click', function () {
+      var btn = this;
+      btn.disabled = true;
+      apiPost('/api/channels/refresh', {}).then(function () {
+        showToast('Đã quét lại App & CLI', 'ok');
+        return fetchState();
+      }).catch(function (e) {
+        showToast('Quét lại thất bại: ' + (e.message || e), 'err');
+      }).finally(function () { btn.disabled = false; });
+    });
+
+    el('btnCreateShortcut').addEventListener('click', function () {
+      apiPost('/api/shortcut', {}).then(function (res) {
+        showToast('Đã tạo lối tắt: ' + (res.path || 'AI Handoff MCP.lnk'), 'ok');
+      }).catch(function (e) {
+        showToast('Tạo lối tắt thất bại: ' + (e.message || e), 'err');
+      });
+    });
+    el('btnQuitApp').addEventListener('click', openQuitModal);
+
+    // Settings tabs
+    var dTabs = document.querySelectorAll('[data-drawer-tab]');
+    for (var dt = 0; dt < dTabs.length; dt++) {
+      dTabs[dt].addEventListener('click', function () { switchSettingsTab(this.getAttribute('data-drawer-tab')); });
+    }
+
+    // Local MCP tab
+    el('btnStartServer').addEventListener('click', function () {
+      runServerAction(function () { return apiPost('/api/server/start', {}); }, 'Đã gửi lệnh bật Local MCP');
+    });
+    el('btnStopServer').addEventListener('click', function () {
+      runServerAction(function () { return apiPost('/api/server/stop', {}); }, 'Đã dừng Local MCP');
+    });
+    el('btnRestartServer').addEventListener('click', function () {
+      runServerAction(function () { return apiPost('/api/server/restart', {}); }, 'Đã khởi động lại Local MCP');
+    });
+    function runReclaimServer() {
+      runServerAction(function () {
+        return apiPost('/api/server/reclaim', {}).then(function (res) {
+          var n = (res && Array.isArray(res.reclaimedPids)) ? res.reclaimedPids.length : 0;
+          showToast(n > 0 ? ('Đã dọn ' + n + ' tiến trình cũ và bật lại Local MCP') : 'Đã dọn cổng và bật lại Local MCP', 'ok');
+          return res;
+        });
+      }, '');
+    }
+    el('btnReclaimBanner').addEventListener('click', runReclaimServer);
+    el('btnReclaimSettings').addEventListener('click', runReclaimServer);
+    function runClearAllData() {
+      if (!window.confirm('Bạn có chắc muốn xóa sạch lịch sử bàn giao, checkpoint, Audit Log và Server Log cũ không?')) return;
+      apiPost('/api/data/clear', {}).then(function () {
+        lastAuditSig = '';
+        if (typeof openAuditRows !== 'undefined' && openAuditRows.clear) openAuditRows.clear();
+        showToast('Đã xóa sạch lịch sử & Log cũ', 'ok');
+        fetchState();
+      }).catch(function (err) {
+        showToast('Không thể xóa dữ liệu: ' + (err && err.message ? err.message : String(err)), 'err');
+      });
+    }
+    el('btnClearHistory').addEventListener('click', runClearAllData);
+    el('btnClearAudit').addEventListener('click', runClearAllData);
+    el('btnToggleKeys').addEventListener('click', function () { showKeys = !showKeys; renderLocalMcpTab(); });
+    el('btnRegenKeys').addEventListener('click', openRegenKeysModal);
+    el('btnCopyLocalUrl').addEventListener('click', function () {
+      var port = (state && state.config && state.config.port) ? state.config.port : 8123;
+      copyText('http://127.0.0.1:' + port + '/mcp', 'Local MCP URL');
+    });
+    el('btnCopyBearerKey').addEventListener('click', function () {
+      copyText((state && state.config && state.config.apiKey) ? state.config.apiKey : '', 'Bearer Key');
+    });
+
+    // Security tab
+    var settingIds = ['optShellEnabled', 'optPort', 'optCommandTimeout', 'optMaxOutput'];
+    function markDirty() {
+      settingsDraft.shellEnabled = el('optShellEnabled').checked;
+      settingsDraft.port = el('optPort').value;
+      settingsDraft.commandTimeout = el('optCommandTimeout').value;
+      settingsDraft.maxOutput = el('optMaxOutput').value;
+      setSettingsDirty(true);
+    }
+    for (var s = 0; s < settingIds.length; s++) {
+      el(settingIds[s]).addEventListener('input', markDirty);
+      el(settingIds[s]).addEventListener('change', markDirty);
+    }
+    el('btnResetSettings').addEventListener('click', function () {
+      settingsDraft.extraDeniedPaths = [];
+      syncSettingsDraftFromState();
+      showToast('Đã hoàn tác thay đổi', 'ok');
+    });
+    el('btnSaveConfig').addEventListener('click', function () { saveConfig(false); });
+    el('btnSaveAndRestart').addEventListener('click', function () { saveConfig(true); });
+    el('btnPickDenied').addEventListener('click', function () {
+      apiPost('/api/pick-folder', {}).then(function (res) { if (!res.cancelled && res.path) addDeniedPath(res.path); });
+    });
+    el('btnAddDenied').addEventListener('click', function () {
+      var v = el('manualDeniedInput').value;
+      if (v.trim()) { addDeniedPath(v); el('manualDeniedInput').value = ''; }
+    });
+
+    // Pipeline CLI tab
+    var plPresets = document.querySelectorAll('[data-pl-preset]');
+    for (var pp = 0; pp < plPresets.length; pp++) {
+      plPresets[pp].addEventListener('click', function () { applyPipelinePreset(this.getAttribute('data-pl-preset')); });
+    }
+    el('btnPlPickFolder').addEventListener('click', function () {
+      apiPost('/api/pick-folder', {}).then(function (res) { if (!res.cancelled && res.path) el('plWorkingDir').value = res.path; });
+    });
+    el('btnPlAddStep').addEventListener('click', function () {
+      var maxSteps = Math.min(10, Math.max(1, parseInt(el('plMaxSteps').value, 10) || 5));
+      if (pipelineDraft.steps.length >= maxSteps) { showToast('Đã đạt giới hạn ' + maxSteps + ' bước', 'warn'); return; }
+      var nextAi = pipelineDraft.steps.length % 3 === 0 ? 'claude' : (pipelineDraft.steps.length % 3 === 1 ? 'codex' : 'gemini');
+      pipelineDraft.steps.push({ ai: nextAi, instruction: '' });
+      renderPipelineStepsEditor();
+    });
+    el('btnPipelineStart').addEventListener('click', function () {
+      var wd = el('plWorkingDir').value.trim();
+      var goal = el('plGoal').value.trim();
+      var maxSteps = Math.min(10, Math.max(1, parseInt(el('plMaxSteps').value, 10) || 5));
+      var timeout = Math.min(1800, Math.max(30, parseInt(el('plTimeoutSec').value, 10) || 300));
+      if (!wd) { showToast('Vui lòng chọn thư mục làm việc', 'warn'); return; }
+      if (!goal) { showToast('Vui lòng nhập mục tiêu (Goal)', 'warn'); return; }
+      plBusy = true;
+      renderPipelineTab();
+      apiPost('/api/pipeline/start', {
+        workingDir: wd,
+        goal: goal,
+        steps: pipelineDraft.steps.slice(0, maxSteps),
+        maxSteps: maxSteps,
+        stepTimeoutSec: timeout,
+        autoApprove: Boolean(el('plAutoApprove').checked)
+      }).then(function () {
+        showToast('Đã chạy Pipeline CLI', 'ok');
+        lastPlLogSig = '';
+        lastPlProgressSig = '';
+        return fetchState();
+      }).catch(function (e) {
+        showToast('Không chạy được Pipeline: ' + (e.message || e), 'err');
+      }).finally(function () {
+        plBusy = false;
+        if (state) renderPipelineTab();
+      });
+    });
+    el('btnPipelineStop').addEventListener('click', function () {
+      apiPost('/api/pipeline/stop', {}).then(function () { showToast('Đã dừng Pipeline', 'warn'); return fetchState(); });
+    });
+    el('btnPipelineClear').addEventListener('click', function () {
+      apiPost('/api/pipeline/clear', {}).then(function () {
+        lastPlLogSig = '';
+        lastPlProgressSig = '';
+        showToast('Đã xóa log Pipeline', 'ok');
+        return fetchState();
+      }).catch(function (e) { showToast(e.message || e, 'err'); });
+    });
+    el('btnPlCopyLogs').addEventListener('click', function () {
+      var logs = (state && state.cli && state.cli.pipeline && Array.isArray(state.cli.pipeline.logs)) ? state.cli.pipeline.logs : [];
+      copyText(logs.join('\n'), 'log pipeline');
+    });
+
+    // Modal & keyboard
+    el('modalCancel').addEventListener('click', closeModal);
+    el('modalConfirm').addEventListener('click', function () {
+      if (modalConfirmFn) {
+        var keep = modalConfirmFn();
+        if (keep !== false) closeModal();
+      } else {
+        closeModal();
+      }
+    });
+    el('modalBackdrop').addEventListener('click', function (ev) { if (ev.target === this) closeModal(); });
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') {
+        if (el('modalBackdrop').classList.contains('open')) closeModal();
+        else if (auditDrawerOpen) closeAuditDrawer();
+        else if (settingsDrawerOpen) closeSettingsDrawer();
+      }
+    });
+  }
+
+  bindEvents();
+  renderAiCards(true);
+  syncModeChips();
+  syncChannelModeControls();
+  syncSubmitButton();
+  renderAttachedImages();
+  fetchState();
+  pollTimer = setInterval(fetchState, POLL_INTERVAL);
+})();
+</script>
+</body>
+</html>

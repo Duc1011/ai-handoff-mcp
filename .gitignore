@@ -1,0 +1,23 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Runtime state & logs
+data/
+*.log
+*.bak*
+
+# Dependencies & build outputs
+node_modules/
+desktop-rust/target/
+AI-Handoff-MCP.exe
+AI-Handoff-MCP.exe.WebView2/
+bin/
+release/
+dist/
+*.pdb
+
+# OS files
+.DS_Store
+Thumbs.db

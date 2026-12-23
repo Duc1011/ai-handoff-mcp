@@ -1,0 +1,937 @@
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_GIT_CHANGED_FILES: usize = 40;
+const MAX_NON_GIT_FILES: usize = 15;
+const MAX_SCAN_DEPTH: usize = 4;
+const MAX_DIFF_STAT_CHARS: usize = 1500;
+const MAX_DIFF_EXCERPT_CHARS: usize = 6000;
+
+const GIT_SKIP_DIRS: &[&str] = &["node_modules", "target", "bin"];
+const NON_GIT_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "bin",
+    ".next",
+    "__pycache__",
+    ".venv",
+    ".cache",
+    "app-profile",
+];
+
+const DIFF_EXCLUDES: &[&str] = &[
+    ":(exclude)package-lock.json",
+    ":(exclude)Cargo.lock",
+    ":(exclude)*.png",
+    ":(exclude)*.jpg",
+    ":(exclude)*.ico",
+    ":(exclude)*.exe",
+    ":(exclude)*.zip",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFileEntry {
+    pub path: String,
+    pub status: String,
+    pub modified_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectContextSnapshot {
+    pub project_dir: String,
+    pub is_git_repo: bool,
+    pub branch: Option<String>,
+    pub changed_files: Vec<ChangedFileEntry>,
+    pub diff_stat: String,
+    pub diff_excerpt: String,
+    pub scanned_at: String,
+}
+
+fn hide_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn system_time_to_iso(time: SystemTime) -> String {
+    let dt: DateTime<Utc> = DateTime::from(time);
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn file_modified_iso(path: &Path) -> String {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(system_time_to_iso)
+        .unwrap_or_default()
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+}
+
+fn should_skip_dir_name(name: &str, skip_list: &[&str]) -> bool {
+    skip_list.iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
+fn should_skip_relative_path(rel_path: &str, skip_list: &[&str]) -> bool {
+    let normalized = normalize_rel_path(rel_path);
+    normalized
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| should_skip_dir_name(seg, skip_list))
+}
+
+fn truncate_utf8_chars(input: &str, max_chars: usize, suffix: &str) -> String {
+    let total_chars = input.chars().count();
+    if total_chars <= max_chars {
+        return input.to_string();
+    }
+
+    let suffix_chars = suffix.chars().count();
+    if max_chars <= suffix_chars {
+        return suffix.chars().take(max_chars).collect();
+    }
+
+    let keep_chars = max_chars - suffix_chars;
+    let mut byte_end = input.len();
+    for (idx, (byte_idx, _)) in input.char_indices().enumerate() {
+        if idx == keep_chars {
+            byte_end = byte_idx;
+            break;
+        }
+    }
+
+    let mut cut = &input[..byte_end];
+    if let Some(nl_pos) = cut.rfind('\n') {
+        let chars_after_nl = cut[nl_pos..].chars().count();
+        if chars_after_nl <= 200 && nl_pos > 0 {
+            cut = &cut[..nl_pos];
+        }
+    }
+
+    format!("{}{}", cut.trim_end(), suffix)
+}
+
+fn run_git(working_dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(working_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn is_git_work_tree(working_dir: &Path) -> bool {
+    run_git(working_dir, &["rev-parse", "--is-inside-work-tree"])
+        .map(|out| out.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn map_porcelain_status(x: char, y: char) -> &'static str {
+    if x == '?' || y == '?' {
+        "?"
+    } else if x == 'R' || y == 'R' {
+        "R"
+    } else if x == 'D' || y == 'D' {
+        "D"
+    } else if x == 'A' || y == 'A' {
+        "A"
+    } else {
+        "M"
+    }
+}
+
+fn parse_porcelain_line(line: &str) -> Option<(String, &'static str)> {
+    let mut chars = line.chars();
+    let x = chars.next()?;
+    let y = chars.next()?;
+    let sep = chars.next()?;
+    if sep != ' ' {
+        return None;
+    }
+
+    let raw_rest = chars.as_str();
+    let raw_path = if (x == 'R' || y == 'R' || x == 'C' || y == 'C') && raw_rest.contains(" -> ") {
+        raw_rest.rsplit(" -> ").next().unwrap_or(raw_rest)
+    } else {
+        raw_rest
+    };
+
+    let unquoted = unquote_git_path(raw_path);
+    if unquoted.is_empty() {
+        return None;
+    }
+
+    Some((normalize_rel_path(&unquoted), map_porcelain_status(x, y)))
+}
+
+fn combine_sections(unstaged: &str, staged: &str, staged_header: &str) -> String {
+    let u = unstaged.trim_end();
+    let s = staged.trim_end();
+    match (u.is_empty(), s.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => u.to_string(),
+        (true, false) => s.to_string(),
+        (false, false) => format!("{}\n\n{}\n{}", u, staged_header, s),
+    }
+}
+
+fn scan_git_context(working_dir: &Path, project_dir: String, scanned_at: String) -> ProjectContextSnapshot {
+    let branch_raw = run_git(working_dir, &["branch", "--show-current"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let branch = if branch_raw.is_empty() {
+        Some("HEAD".to_string())
+    } else {
+        Some(branch_raw)
+    };
+
+    let mut changed_files = Vec::new();
+    if let Some(status_out) = run_git(working_dir, &["-c", "core.quotepath=false", "status", "--porcelain=v1"]) {
+        for line in status_out.lines() {
+            if changed_files.len() >= MAX_GIT_CHANGED_FILES {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((rel_path, status)) = parse_porcelain_line(line) else {
+                continue;
+            };
+            if should_skip_relative_path(&rel_path, GIT_SKIP_DIRS) {
+                continue;
+            }
+            let full_path = working_dir.join(&rel_path);
+            let modified_at = file_modified_iso(&full_path);
+            changed_files.push(ChangedFileEntry {
+                path: rel_path,
+                status: status.to_string(),
+                modified_at,
+            });
+        }
+    }
+
+    let unstaged_stat = run_git(working_dir, &["diff", "--stat"]).unwrap_or_default();
+    let staged_stat = run_git(working_dir, &["diff", "--cached", "--stat"]).unwrap_or_default();
+    let combined_stat = combine_sections(&unstaged_stat, &staged_stat, "# Staged");
+    let diff_stat = truncate_utf8_chars(&combined_stat, MAX_DIFF_STAT_CHARS, "\n... (stat rút gọn)");
+
+    let mut unstaged_args = vec!["diff", "--unified=2", "--", "."];
+    unstaged_args.extend_from_slice(DIFF_EXCLUDES);
+    let unstaged_diff = run_git(working_dir, &unstaged_args).unwrap_or_default();
+
+    let mut staged_args = vec!["diff", "--cached", "--unified=2", "--", "."];
+    staged_args.extend_from_slice(DIFF_EXCLUDES);
+    let staged_diff = run_git(working_dir, &staged_args).unwrap_or_default();
+
+    let combined_diff = combine_sections(&unstaged_diff, &staged_diff, "# Staged diff");
+    let diff_excerpt = truncate_utf8_chars(&combined_diff, MAX_DIFF_EXCERPT_CHARS, "\n... (diff rút gọn)");
+
+    ProjectContextSnapshot {
+        project_dir,
+        is_git_repo: true,
+        branch,
+        changed_files,
+        diff_stat,
+        diff_excerpt,
+        scanned_at,
+    }
+}
+
+fn collect_recent_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(SystemTime, String)>,
+) {
+    if depth >= MAX_SCAN_DEPTH {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+
+        if file_type.is_dir() {
+            if should_skip_dir_name(&name_str, NON_GIT_SKIP_DIRS) {
+                continue;
+            }
+            collect_recent_files(root, &path, depth + 1, out);
+        } else if file_type.is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            out.push((mtime, normalize_rel_path(&rel)));
+        }
+    }
+}
+
+fn scan_non_git_context(
+    working_dir: &Path,
+    project_dir: String,
+    scanned_at: String,
+) -> ProjectContextSnapshot {
+    let mut files = Vec::new();
+    collect_recent_files(working_dir, working_dir, 0, &mut files);
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    files.truncate(MAX_NON_GIT_FILES);
+
+    let changed_files = files
+        .into_iter()
+        .map(|(mtime, rel_path)| ChangedFileEntry {
+            path: rel_path,
+            status: "recent".to_string(),
+            modified_at: system_time_to_iso(mtime),
+        })
+        .collect();
+
+    ProjectContextSnapshot {
+        project_dir,
+        is_git_repo: false,
+        branch: None,
+        changed_files,
+        diff_stat: String::new(),
+        diff_excerpt: String::new(),
+        scanned_at,
+    }
+}
+
+pub fn scan_project_context(working_dir: &Path) -> ProjectContextSnapshot {
+    let project_dir = working_dir.to_string_lossy().to_string();
+    let scanned_at = now_iso();
+
+    if project_dir.trim().is_empty() || !working_dir.exists() || !working_dir.is_dir() {
+        return ProjectContextSnapshot {
+            project_dir,
+            is_git_repo: false,
+            branch: None,
+            changed_files: Vec::new(),
+            diff_stat: String::new(),
+            diff_excerpt: String::new(),
+            scanned_at,
+        };
+    }
+
+    if is_git_work_tree(working_dir) {
+        scan_git_context(working_dir, project_dir, scanned_at)
+    } else {
+        scan_non_git_context(working_dir, project_dir, scanned_at)
+    }
+}
+
+fn mode_label_vi(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "review" => "Review dự án",
+        "continue" => "Làm tiếp công việc",
+        "improve" => "Tối ưu & cải thiện",
+        _ => "Review dự án",
+    }
+}
+
+fn mode_instruction_vi(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "review" => "Hãy review chi tiết dự án và góp ý các thay đổi.",
+        "continue" => "Hãy tiếp tục làm phần việc còn dở dựa trên ngữ cảnh hiện tại.",
+        "improve" => "Hãy đề xuất và thực hiện các cải thiện, tối ưu quan trọng.",
+        _ => "Hãy review chi tiết dự án và góp ý các thay đổi.",
+    }
+}
+
+fn ai_display_name(target_ai: &str) -> String {
+    match target_ai.trim().to_ascii_lowercase().as_str() {
+        "claude" => "Claude".to_string(),
+        "chatgpt" | "openai" | "codex" => "ChatGPT".to_string(),
+        "gemini" => "Gemini".to_string(),
+        "" => "AI".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn clean_opt(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn clean_list(items: &[String]) -> Vec<&str> {
+    items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn build_switch_prompt(
+    target_ai: &str,
+    mode: &str,
+    pack_style: &str,
+    snapshot: &ProjectContextSnapshot,
+    checkpoint_summary: Option<&str>,
+    checkpoint_ai: Option<&str>,
+    checkpoint_decisions: &[String],
+    checkpoint_open_issues: &[String],
+    checkpoint_next_focus: Option<&str>,
+    user_note: &str,
+    image_paths: &[String],
+) -> String {
+    let ai_name = ai_display_name(target_ai);
+    let mode_label = mode_label_vi(mode);
+    let mode_instruction = mode_instruction_vi(mode);
+    let project_dir = snapshot.project_dir.trim();
+    let note = user_note.trim();
+    let images = clean_list(image_paths);
+
+    if pack_style.trim().eq_ignore_ascii_case("mcp") {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "[Chuyển giao cho {} — Local MCP] Nhiệm vụ: {}",
+            ai_name, mode_label
+        ));
+        if !project_dir.is_empty() {
+            let branch_suffix = match (snapshot.is_git_repo, snapshot.branch.as_deref()) {
+                (true, Some(b)) if !b.trim().is_empty() => format!(" (branch: {})", b.trim()),
+                _ => String::new(),
+            };
+            lines.push(format!("Dự án: {}{}", project_dir, branch_suffix));
+        }
+
+        let cp_ai = clean_opt(checkpoint_ai);
+        let cp_summary = clean_opt(checkpoint_summary);
+        let cp_decisions = clean_list(checkpoint_decisions);
+        let cp_issues = clean_list(checkpoint_open_issues);
+        let cp_next = clean_opt(checkpoint_next_focus);
+        if cp_ai.is_some()
+            || cp_summary.is_some()
+            || !cp_decisions.is_empty()
+            || !cp_issues.is_empty()
+            || cp_next.is_some()
+        {
+            lines.push("Checkpoint mới nhất:".to_string());
+            if let Some(ai) = cp_ai {
+                lines.push(format!("- AI trước: {}", ai));
+            }
+            if let Some(summary) = cp_summary {
+                lines.push(format!("- Tóm tắt: {}", summary));
+            }
+            if !cp_decisions.is_empty() {
+                lines.push(format!("- Quyết định: {}", cp_decisions.join("; ")));
+            }
+            if !cp_issues.is_empty() {
+                lines.push(format!("- Vấn đề mở: {}", cp_issues.join("; ")));
+            }
+            if let Some(next) = cp_next {
+                lines.push(format!("- Tiếp theo: {}", next));
+            }
+        }
+
+        if !snapshot.changed_files.is_empty() {
+            let label = if snapshot.is_git_repo {
+                "File vừa thay đổi:"
+            } else {
+                "File mới sửa gần đây:"
+            };
+            lines.push(label.to_string());
+            for entry in snapshot.changed_files.iter().take(15) {
+                lines.push(format!("- [{}] {}", entry.status, entry.path));
+            }
+            if snapshot.changed_files.len() > 15 {
+                lines.push(format!(
+                    "- ... (+{} file khác)",
+                    snapshot.changed_files.len() - 15
+                ));
+            }
+        }
+
+        if !images.is_empty() {
+            lines.push("Ảnh đính kèm (gọi Local MCP `read_image` để xem):".to_string());
+            for img in &images {
+                lines.push(format!("- {}", img));
+            }
+        }
+
+        if !note.is_empty() {
+            lines.push(format!("Yêu cầu cụ thể: {}", note));
+        }
+
+        if !project_dir.is_empty() {
+            lines.push(format!(
+                "→ Hãy gọi Local MCP tool `get_handoff_context` với projectDir=\"{}\" để lấy đầy đủ ngữ cảnh chung.",
+                project_dir
+            ));
+        } else {
+            lines.push(
+                "→ Hãy gọi Local MCP tool `get_handoff_context` để lấy đầy đủ ngữ cảnh chung."
+                    .to_string(),
+            );
+        }
+        lines.push(mode_instruction.to_string());
+        return lines.join("\n");
+    }
+
+    let mut sections = Vec::new();
+
+    let mut header = vec![
+        format!("# Chuyển giao công việc cho {}", ai_name),
+        format!("- Nhiệm vụ: {}", mode_label),
+    ];
+    if !project_dir.is_empty() {
+        let repo_info = if snapshot.is_git_repo {
+            match snapshot.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+                Some(b) => format!(" (git: {})", b),
+                None => " (git)".to_string(),
+            }
+        } else {
+            " (thư mục thường)".to_string()
+        };
+        header.push(format!("- Dự án: {}{}", project_dir, repo_info));
+    }
+    sections.push(header.join("\n"));
+
+    let cp_ai = clean_opt(checkpoint_ai);
+    let cp_summary = clean_opt(checkpoint_summary);
+    let cp_decisions = clean_list(checkpoint_decisions);
+    let cp_issues = clean_list(checkpoint_open_issues);
+    let cp_next = clean_opt(checkpoint_next_focus);
+
+    if cp_ai.is_some()
+        || cp_summary.is_some()
+        || !cp_decisions.is_empty()
+        || !cp_issues.is_empty()
+        || cp_next.is_some()
+    {
+        let mut cp_lines = vec!["## Checkpoint mới nhất".to_string()];
+        if let Some(ai) = cp_ai {
+            cp_lines.push(format!("- AI trước: {}", ai));
+        }
+        if let Some(summary) = cp_summary {
+            cp_lines.push(format!("- Tóm tắt: {}", summary));
+        }
+        if !cp_decisions.is_empty() {
+            cp_lines.push(format!("- Quyết định: {}", cp_decisions.join("; ")));
+        }
+        if !cp_issues.is_empty() {
+            cp_lines.push(format!("- Vấn đề đang mở: {}", cp_issues.join("; ")));
+        }
+        if let Some(next) = cp_next {
+            cp_lines.push(format!("- Bước tiếp theo: {}", next));
+        }
+        sections.push(cp_lines.join("\n"));
+    }
+
+    if !snapshot.changed_files.is_empty() {
+        let title = if snapshot.is_git_repo {
+            "## File thay đổi"
+        } else {
+            "## File mới sửa gần đây"
+        };
+        let mut file_lines = vec![title.to_string()];
+        for entry in &snapshot.changed_files {
+            file_lines.push(format!("- [{}] {}", entry.status, entry.path));
+        }
+        sections.push(file_lines.join("\n"));
+    }
+
+    if !snapshot.diff_stat.trim().is_empty() {
+        sections.push(format!(
+            "## Tóm tắt diff\n```\n{}\n```",
+            snapshot.diff_stat.trim_end()
+        ));
+    }
+
+    if !snapshot.diff_excerpt.trim().is_empty() {
+        sections.push(format!(
+            "## Diff rút gọn\n```diff\n{}\n```",
+            snapshot.diff_excerpt.trim_end()
+        ));
+    }
+
+    if !images.is_empty() {
+        let mut img_lines = vec![
+            "## Ảnh đính kèm (gọi MCP `read_image` hoặc xem ảnh dán thủ công)".to_string(),
+        ];
+        for img in &images {
+            img_lines.push(format!("- {}", img));
+        }
+        sections.push(img_lines.join("\n"));
+    }
+
+    if !note.is_empty() {
+        sections.push(format!("## Ghi chú thêm\n{}", note));
+    }
+
+    sections.push(mode_instruction.to_string());
+    sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "ai_handoff_ctx_test_{}_{}_{}",
+                std::process::id(),
+                name,
+                stamp
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(path, content).expect("write test file");
+    }
+
+    #[test]
+    fn non_git_scan_skips_ignored_dirs_sorts_newest_first_and_caps_at_15() {
+        let dir = TempDirGuard::new("non_git");
+
+        // Ignored directories should never appear
+        for skipped in [
+            ".git/config",
+            "node_modules/pkg/index.js",
+            "target/debug/app.exe",
+            "dist/bundle.js",
+            "build/out.js",
+            "bin/helper.exe",
+            ".next/cache.js",
+            "__pycache__/mod.pyc",
+            ".venv/py.exe",
+            ".cache/data.bin",
+            "app-profile/prefs.json",
+        ] {
+            write_file(&dir.path.join(skipped), "ignored");
+        }
+
+        // Depth > 4 file should not appear (root/a/b/c/d/too_deep.txt is depth 5)
+        write_file(&dir.path.join("a/b/c/d/too_deep.txt"), "deep");
+
+        // Create 17 filler files so total valid files = 20 (> 15 cap)
+        for i in 0..17 {
+            write_file(&dir.path.join(format!("src/file_{:02}.rs", i)), "fn f() {}");
+        }
+
+        // Deterministic ordering for 3 key files
+        thread::sleep(Duration::from_millis(25));
+        write_file(&dir.path.join("oldest.rs"), "// oldest");
+        thread::sleep(Duration::from_millis(25));
+        write_file(&dir.path.join("nested/middle.rs"), "// middle");
+        thread::sleep(Duration::from_millis(25));
+        write_file(&dir.path.join("newest.rs"), "// newest");
+
+        let snapshot = scan_project_context(&dir.path);
+
+        assert!(!snapshot.is_git_repo);
+        assert!(snapshot.branch.is_none());
+        assert!(snapshot.diff_stat.is_empty());
+        assert!(snapshot.diff_excerpt.is_empty());
+        assert!(!snapshot.scanned_at.is_empty());
+        assert_eq!(snapshot.changed_files.len(), 15);
+
+        for entry in &snapshot.changed_files {
+            assert_eq!(entry.status, "recent");
+            assert!(!entry.modified_at.is_empty());
+            assert!(!entry.path.contains("too_deep.txt"));
+            for skip in NON_GIT_SKIP_DIRS {
+                assert!(
+                    !should_skip_relative_path(&entry.path, &[*skip]),
+                    "expected {} to be skipped (matched {})",
+                    entry.path,
+                    skip
+                );
+            }
+        }
+
+        let pos = |p: &str| snapshot.changed_files.iter().position(|e| e.path == p);
+        let p_new = pos("newest.rs").expect("newest.rs present");
+        let p_mid = pos("nested/middle.rs").expect("nested/middle.rs present");
+        let p_old = pos("oldest.rs").expect("oldest.rs present");
+        assert!(p_new < p_mid && p_mid < p_old);
+
+        let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert!(!serialized.to_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn missing_working_dir_handled_gracefully() {
+        let missing = std::env::temp_dir().join("ai_handoff_ctx_definitely_missing_xyz");
+        let snapshot = scan_project_context(&missing);
+        assert!(!snapshot.is_git_repo);
+        assert!(snapshot.branch.is_none());
+        assert!(snapshot.changed_files.is_empty());
+        assert!(snapshot.diff_stat.is_empty());
+        assert!(snapshot.diff_excerpt.is_empty());
+        assert!(!snapshot.scanned_at.is_empty());
+    }
+
+    #[test]
+    fn truncate_utf8_respects_multibyte_boundaries() {
+        let text = "Dòng 1: Tiếng Việt có dấu\nDòng 2: kiểm tra cắt chuỗi UTF-8 an toàn\nDòng 3: hết.";
+        let suffix = "\n... (diff rút gọn)";
+        let truncated = truncate_utf8_chars(text, 40, suffix);
+        assert!(truncated.ends_with(suffix));
+        assert!(truncated.chars().count() <= 40);
+
+        let exact = truncate_utf8_chars("abc", 10, suffix);
+        assert_eq!(exact, "abc");
+    }
+
+    #[test]
+    fn build_switch_prompt_mcp_is_compact_and_omits_diff() {
+        let snapshot = ProjectContextSnapshot {
+            project_dir: "C:\\demo\\app".to_string(),
+            is_git_repo: true,
+            branch: Some("main".to_string()),
+            changed_files: vec![ChangedFileEntry {
+                path: "src/main.rs".to_string(),
+                status: "M".to_string(),
+                modified_at: "2026-12-23T07:00:00Z".to_string(),
+            }],
+            diff_stat: "DIFF_STAT_SENTINEL | 42 +++---".to_string(),
+            diff_excerpt: "DIFF_EXCERPT_SENTINEL\n+fn updated() {}".repeat(100),
+            scanned_at: "2026-12-23T07:01:00Z".to_string(),
+        };
+
+        let images = vec!["C:\\demo\\shot.png".to_string()];
+        let prompt = build_switch_prompt(
+            "claude",
+            "continue",
+            "mcp",
+            &snapshot,
+            Some("Đang làm chức năng đăng nhập"),
+            Some("chatgpt"),
+            &["Dùng session cục bộ".to_string()],
+            &["Chưa xử lý timeout".to_string()],
+            Some("Hoàn thiện UI form"),
+            "Ưu tiên sửa bug lưu file",
+            &images,
+        );
+
+        assert!(prompt.contains("get_handoff_context"));
+        assert!(prompt.contains("C:\\demo\\app"));
+        assert!(prompt.contains("Làm tiếp công việc"));
+        assert!(prompt.contains("Đang làm chức năng đăng nhập"));
+        assert!(prompt.contains("Dùng session cục bộ"));
+        assert!(prompt.contains("Chưa xử lý timeout"));
+        assert!(prompt.contains("Hoàn thiện UI form"));
+        assert!(prompt.contains("- [M] src/main.rs"));
+        assert!(prompt.contains("read_image"));
+        assert!(prompt.contains("C:\\demo\\shot.png"));
+        assert!(prompt.contains("Ưu tiên sửa bug lưu file"));
+        assert!(!prompt.contains("DIFF_STAT_SENTINEL"));
+        assert!(!prompt.contains("DIFF_EXCERPT_SENTINEL"));
+        assert!(prompt.chars().count() < 1000);
+        assert!(!prompt.to_lowercase().contains("token"));
+
+        let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert!(!serialized.to_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn build_switch_prompt_full_includes_all_sections_and_no_token_text() {
+        let snapshot = ProjectContextSnapshot {
+            project_dir: "C:\\demo\\repo".to_string(),
+            is_git_repo: true,
+            branch: Some("feat/ctx".to_string()),
+            changed_files: vec![
+                ChangedFileEntry {
+                    path: "src/lib.rs".to_string(),
+                    status: "M".to_string(),
+                    modified_at: "2026-12-23T07:00:00Z".to_string(),
+                },
+                ChangedFileEntry {
+                    path: "src/new_mod.rs".to_string(),
+                    status: "A".to_string(),
+                    modified_at: "2026-12-23T07:00:10Z".to_string(),
+                },
+            ],
+            diff_stat: "src/lib.rs | 4 ++--".to_string(),
+            diff_excerpt: "@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;".to_string(),
+            scanned_at: "2026-12-23T07:01:00Z".to_string(),
+        };
+
+        let prompt = build_switch_prompt(
+            "gemini",
+            "review",
+            "full",
+            &snapshot,
+            Some("Đã tách module context"),
+            Some("claude"),
+            &["Giữ nguyên API cũ".to_string()],
+            &["Kiểm tra trường hợp Windows path".to_string()],
+            Some("Chạy lại unit test"),
+            "Xem kỹ phần Unicode",
+            &["C:\\demo\\ui.png".to_string()],
+        );
+
+        assert!(prompt.contains("Gemini"));
+        assert!(prompt.contains("Review dự án"));
+        assert!(prompt.contains("C:\\demo\\repo"));
+        assert!(prompt.contains("feat/ctx"));
+        assert!(prompt.contains("claude"));
+        assert!(prompt.contains("Đã tách module context"));
+        assert!(prompt.contains("Giữ nguyên API cũ"));
+        assert!(prompt.contains("Kiểm tra trường hợp Windows path"));
+        assert!(prompt.contains("Chạy lại unit test"));
+        assert!(prompt.contains("- [M] src/lib.rs"));
+        assert!(prompt.contains("- [A] src/new_mod.rs"));
+        assert!(prompt.contains("src/lib.rs | 4 ++--"));
+        assert!(prompt.contains("+let a = 2;"));
+        assert!(prompt.contains("read_image"));
+        assert!(prompt.contains("C:\\demo\\ui.png"));
+        assert!(prompt.contains("Xem kỹ phần Unicode"));
+        assert!(!prompt.to_lowercase().contains("token"));
+
+        let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert!(!serialized.to_lowercase().contains("token"));
+
+        let improve = build_switch_prompt(
+            "chatgpt",
+            "improve",
+            "mcp",
+            &snapshot,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            "",
+            &[],
+        );
+        assert!(improve.contains("Tối ưu & cải thiện"));
+
+        let default_mode = build_switch_prompt(
+            "claude",
+            "unknown",
+            "mcp",
+            &snapshot,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            "",
+            &[],
+        );
+        assert!(default_mode.contains("Review dự án"));
+    }
+
+    #[test]
+    fn porcelain_parsing_status_mapping_and_skip_filter() {
+        assert_eq!(parse_porcelain_line("?? src/new.rs"), Some(("src/new.rs".to_string(), "?")));
+        assert_eq!(parse_porcelain_line(" M src/main.rs"), Some(("src/main.rs".to_string(), "M")));
+        assert_eq!(parse_porcelain_line("A  src/add.rs"), Some(("src/add.rs".to_string(), "A")));
+        assert_eq!(parse_porcelain_line(" D src/del.rs"), Some(("src/del.rs".to_string(), "D")));
+        assert_eq!(
+            parse_porcelain_line("R  src/old.rs -> src/new.rs"),
+            Some(("src/new.rs".to_string(), "R"))
+        );
+        assert_eq!(
+            parse_porcelain_line(" M \"src/has space/file.rs\""),
+            Some(("src/has space/file.rs".to_string(), "M"))
+        );
+
+        assert!(should_skip_relative_path("node_modules/pkg/a.js", GIT_SKIP_DIRS));
+        assert!(should_skip_relative_path("desktop-rust/target/debug/x.exe", GIT_SKIP_DIRS));
+        assert!(should_skip_relative_path("bin/tool.exe", GIT_SKIP_DIRS));
+        assert!(!should_skip_relative_path("desktop-rust/src/context.rs", GIT_SKIP_DIRS));
+    }
+}

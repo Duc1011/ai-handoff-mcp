@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js dependencies
+        run: npm ci
+
+      - name: Run Node.js verification suite
+        run: node tests/verify.mjs
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path desktop-rust/Cargo.toml
+
+      - name: Build Rust release binary
+        run: cargo build --release --manifest-path desktop-rust/Cargo.toml
