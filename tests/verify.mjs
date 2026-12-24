@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { copyFolder } from './helpers/harness.mjs';
@@ -1029,7 +1030,7 @@ async function main() {
 
     const srv1 = startServerProcess({
       envFile: tmpSecretEnv,
-      extraEnv: { [dummySecretEnvName]: dummySecretEnvVal, VERIFY_ALLOWED: 'allowed-value' },
+      extraEnv: { [dummySecretEnvName]: dummySecretEnvVal, VERIFY_ALLOWED: 'allowed-value', PSModulePath: 'modules-of-powershell-7' },
     });
     runningChildren.push(srv1.child);
     await waitForHealth(port1, srv1.child, srv1.getLogs);
@@ -1291,7 +1292,17 @@ async function main() {
       const out = extractText(res);
       assert.ok(!out.includes(dummySecretEnvVal), 'a variable of the session reached the command');
       assert.ok(out.includes('allowed-value'), 'names in MCP_SHELL_ENV_ALLOW are passed on');
+      assert.ok(!out.includes('modules-of-powershell-7'), 'each PowerShell uses its own modules');
     });
+
+    if (IS_WIN) {
+      await runTest('Windows PowerShell finds its own commands when PowerShell 7 started the server', async () => {
+        const file = path.join(tmpRoot, 'print-env.mjs');
+        const res = await callTool(bearerCtx, 'run_command', { command: `(Get-FileHash -LiteralPath '${file}').Hash`, cwd: tmpRoot });
+        const hash = createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
+        assert.ok(extractText(res).includes(hash), extractText(res));
+      });
+    }
 
     await runTest('copying a folder neither replaces a blocked file nor takes it along', async () => {
       const forged = path.join(tmpRoot, 'forged');

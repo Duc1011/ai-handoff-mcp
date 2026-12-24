@@ -20,13 +20,23 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+use tao::window::{Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use wry::WebViewBuilder;
+use wry::{WebView, WebViewBuilder};
+
+/// How long WebView2 may take to open the page. A first start on a slow computer takes a while.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What ends the wait for the window.
+enum Opening {
+    Finished,
+    Quit,
+}
 
 fn open_external_url(url: &str) {
     let lower = url.to_ascii_lowercase();
@@ -47,15 +57,19 @@ fn main() {
     let headless = has_flag("--headless");
     let result = if headless { run_headless() } else { run_window(has_flag("--minimized")) };
     if let Err(message) = result {
-        eprintln!("AI Handoff MCP: {}", message);
-        if !headless {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("AI Handoff MCP không mở được")
-                .set_description(&message)
-                .show();
-        }
+        report_start_error(&message, !headless);
         std::process::exit(1);
+    }
+}
+
+fn report_start_error(message: &str, dialog: bool) {
+    eprintln!("AI Handoff MCP: {}", message);
+    if dialog {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("AI Handoff MCP không mở được")
+            .set_description(message)
+            .show();
     }
 }
 
@@ -116,33 +130,42 @@ fn run_headless() -> Result<(), String> {
     Ok(())
 }
 
-fn run_window(start_minimized: bool) -> Result<(), String> {
-    let Some(root_dir) = claim_installation()? else {
-        return Ok(());
-    };
-    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-    let notify_proxy = proxy.clone();
-    let backend = Backend::new(
-        root_dir,
-        false,
-        Box::new(move |event| {
-            let _ = notify_proxy.send_event(event);
-        }),
-    )?;
-    let port = open_api(&backend)?;
+/// wry waits for WebView2 while it creates the page, and never returns when WebView2 reports an error.
+/// The event loop does not run yet then, so the app would stay behind unseen, deaf even to "quit",
+/// and keep every later launch from opening. This thread ends it instead.
+fn guard_opening(backend: Arc<Backend>, events: mpsc::Receiver<Opening>) {
+    thread::spawn(move || {
+        let timed_out = match events.recv_timeout(OPENING_TIMEOUT) {
+            Ok(Opening::Quit) => false,
+            Err(mpsc::RecvTimeoutError::Timeout) => true,
+            Ok(Opening::Finished) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        // Also gives up the claim on this installation, so that the app can be opened again.
+        quit(&backend);
+        if timed_out {
+            report_start_error(
+                "WebView2 không mở được giao diện sau 2 phút. Hãy mở lại app. Nếu vẫn vậy, hãy cài lại Microsoft Edge WebView2 Runtime.",
+                true,
+            );
+        }
+        std::process::exit(i32::from(timed_out));
+    });
+}
 
+fn open_window(event_loop: &EventLoop<AppEvent>, port: u16, start_minimized: bool) -> Result<(Window, WebView), String> {
     let window = WindowBuilder::new()
         .with_title("AI Handoff MCP")
         .with_inner_size(LogicalSize::new(1180.0, 820.0))
         .with_min_inner_size(LogicalSize::new(820.0, 560.0))
         .with_visible(!start_minimized)
         .with_window_icon(icon::load_window_icon())
-        .build(&event_loop)
+        .build(event_loop)
         .map_err(|e| format!("Không tạo được cửa sổ: {}", e))?;
 
     let webview = WebViewBuilder::new()
         .with_url(format!("http://127.0.0.1:{}/", port))
+        // A hidden window takes no focus. wry would even fail if WebView2 refused to give it.
+        .with_focused(!start_minimized)
         .with_new_window_req_handler(|target_url| {
             open_external_url(&target_url);
             false
@@ -150,10 +173,37 @@ fn run_window(start_minimized: bool) -> Result<(), String> {
         .build(&window)
         .map_err(|e| format!("Không mở được giao diện. Hãy kiểm tra Microsoft Edge WebView2 Runtime. ({})", e))?;
     if start_minimized {
-        // Not at creation: wry also gives the new page the focus and fails if WebView2 refuses that,
-        // as it may for a hidden page.
         let _ = webview.set_visible(false);
     }
+    Ok((window, webview))
+}
+
+fn run_window(start_minimized: bool) -> Result<(), String> {
+    let Some(root_dir) = claim_installation()? else {
+        return Ok(());
+    };
+    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let notify_proxy = proxy.clone();
+    let (opening, opening_events) = mpsc::channel();
+    let quit_early = opening.clone();
+    let backend = Backend::new(
+        root_dir,
+        false,
+        Box::new(move |event| {
+            if matches!(event, AppEvent::Quit) {
+                let _ = quit_early.send(Opening::Quit);
+            }
+            let _ = notify_proxy.send_event(event);
+        }),
+    )?;
+    let port = open_api(&backend)?;
+
+    guard_opening(Arc::clone(&backend), opening_events);
+    let opened = open_window(&event_loop, port, start_minimized);
+    let _ = opening.send(Opening::Finished);
+    let (window, webview) = opened?;
+    backend.window_opened();
 
     let tray_menu = Menu::new();
     let item_open = MenuItem::new("Mở cửa sổ", true, None);

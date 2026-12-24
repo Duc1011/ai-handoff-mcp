@@ -71,10 +71,12 @@ function resolveShellSpec(requestedShell, command) {
 /**
  * Variables a command needs to find programs and temporary folders. Anything else, such as an API
  * key exported in the user's session, stays out unless its name is listed in MCP_SHELL_ENV_ALLOW.
+ * PSModulePath is left out on purpose: the value of PowerShell 7 hides commands such as Get-FileHash
+ * from Windows PowerShell, and without one each PowerShell uses its own.
  */
 const SHELL_ENV = new Set([
   // Windows
-  'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT', 'PSMODULEPATH', 'OS', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT', 'OS', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
   'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'ALLUSERSPROFILE', 'PUBLIC',
   'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)', 'COMMONPROGRAMW6432',
   'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER',

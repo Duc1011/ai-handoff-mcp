@@ -1,6 +1,6 @@
 [package]
 name = "ai-handoff-mcp-app"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "AI Handoff MCP — Native Windows Desktop App with System Tray"
 

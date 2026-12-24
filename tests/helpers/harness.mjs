@@ -486,7 +486,7 @@ export class DesktopApp {
     const ended = await Promise.race([exited.then(() => true), sleep(12000).then(() => false)]);
     if (ended) return;
     killTree(this.child);
-    throw new Error('the desktop app did not end after "Quit"');
+    throw new Error(`the desktop app did not end after "Quit". It said: ${this.log.slice(-600) || 'nothing'}`);
   }
 
   /** End the process without giving it a chance to clean up. */

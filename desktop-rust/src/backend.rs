@@ -91,6 +91,7 @@ struct InnerState {
     project_context: Option<ProjectContextSnapshot>,
     channels_scanned: bool,
     upgrade_notice: Option<UpgradeNotice>,
+    window_open: bool,
     quitting: bool,
 }
 
@@ -138,6 +139,7 @@ struct LogsPayload {
 struct StatePayload {
     active_project: Option<String>,
     project_required: bool,
+    window_open: bool,
     /// The folder in the settings when it cannot be found any more.
     missing_project: Option<String>,
     running: RunningState,
@@ -245,6 +247,7 @@ impl Backend {
                 project_context: None,
                 channels_scanned: false,
                 upgrade_notice,
+                window_open: false,
                 quitting: false,
             }),
             notify,
@@ -263,6 +266,10 @@ impl Backend {
 
     pub fn log(&self, message: &str) {
         self.lock().server_logs.push(message);
+    }
+
+    pub fn window_opened(&self) {
+        self.lock().window_open = true;
     }
 
     fn emit_state_changed(&self) {
@@ -655,6 +662,7 @@ impl Backend {
 
         Ok(StatePayload {
             project_required: active_project.is_none(),
+            window_open: st.window_open,
             missing_project: cfg.active_project.clone().filter(|_| active_project.is_none()),
             active_project,
             running,

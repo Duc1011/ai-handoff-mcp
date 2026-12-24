@@ -2,6 +2,12 @@
 
 All notable changes to **AI Handoff MCP** are documented in this file.
 
+## [1.0.2] - 2026-12-24
+
+### Fixed
+- **The app no longer stays behind unseen when WebView2 fails or takes too long to start.** It showed no error, ignored "Quit" and kept every later launch from opening, until it was ended in Task Manager. It now can be quit at any time, reports the problem after two minutes, and can be opened again. v1.0.0 and v1.0.1 are affected.
+- Commands that an AI runs in Windows PowerShell find `Get-FileHash` and similar commands also when PowerShell 7 started the server.
+
 ## [1.0.1] - 2026-12-24
 
 Fixes the five problems found in the review of v1.0.0 and narrows what an AI can reach by default.

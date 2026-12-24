@@ -569,15 +569,23 @@ try {
     await one.quit();
   });
 
-  const WINDOW = 'the app opens its real window and tray icon, and quits by itself';
   if (opts.window && !hasWebView2()) {
-    skip(WINDOW, 'the WebView2 Runtime is not installed');
+    skip('the real window', 'the WebView2 Runtime is not installed');
   } else if (opts.window) {
-    await test(WINDOW, async () => {
-      const app = await ws.app();
-      await app.start({ args: ['--minimized'] });
-      const profile = path.join(app.dir, 'AI-Handoff-MCP.exe.WebView2');
-      await waitFor(() => fs.existsSync(profile), { what: 'WebView2 to start', timeoutMs: 40000 });
+    await test('the app can be quit while its window is still opening', async () => {
+      const app = await (await ws.app()).start({ args: ['--minimized'] });
+      await app.quit();
+      assert.equal(app.child.exitCode, 0);
+    });
+
+    await test('the app opens its real window and tray icon, and quits by itself', async () => {
+      const app = await (await ws.app()).start({ args: ['--minimized'] });
+      try {
+        // Longer than the app itself waits for WebView2, so that its own message shows up here.
+        await waitFor(async () => (await app.state()).windowOpen, { what: 'the window to open', timeoutMs: 130000 });
+      } catch (err) {
+        throw new Error(`${err.message}. The app said: ${app.log.slice(-600) || 'nothing'}`);
+      }
       assert.equal((await app.state()).projectRequired, true);
       await app.quit();
       assert.equal(app.child.exitCode, 0);

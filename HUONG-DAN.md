@@ -234,6 +234,7 @@ Bạn cũng có thể mở `http://127.0.0.1:8123/dashboard` rồi nhập Bearer
 | --- | --- |
 | **“Cổng 8123 đang bận”** | Thông báo ghi tên và PID của chương trình đang dùng cổng. App chỉ tự tắt server cũ của chính bản cài này. Với chương trình khác (kể cả server của v1.0.0 còn sót), bạn tự tắt trong Task Manager hoặc đổi cổng, rồi bấm **Thử lại**. |
 | **“Không đọc được lịch sử bàn giao”** | File `data\hub.json` bị mất hoặc hỏng. App đã dừng ghi để không làm mất dữ liệu. Bấm **Khôi phục bản tốt gần nhất**. File hỏng được giữ lại với tên `hub.damaged-….json`. |
+| **“WebView2 không mở được giao diện”** | Mở lại app. Nếu vẫn vậy, cài lại [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) rồi mở lại app. |
 | **AI báo `PROJECT_NOT_OPEN`** | AI đang hỏi về một dự án khác. Mở dự án đó trong app trước. |
 | **AI báo `TASK_UNASSIGNED`** | Task có từ v1.0.0 và chưa rõ thuộc dự án nào. Bấm **Xem và gán** trong app. |
 | **AI báo “Shell commands are disabled”** | Quyền Shell đang tắt. Xem lưu ý ở mục 5 trước khi bật. |
