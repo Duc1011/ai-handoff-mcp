@@ -41,7 +41,7 @@ function makeCodeError(code, message) {
 
 /** The app's own files in the data folder. They are changed only through the hub, never as plain files. */
 const DATA_FILES = [
-  'hub.json', 'hub.json.bak', 'hub.lock', 'HANDOFF.md', 'backups', 'app-instance.json', 'server-process.json',
+  'hub.json', 'hub.json.bak', 'hub.lock', 'HANDOFF.md', 'backups', 'app-instance.json', 'server-process.json', 'courier',
   'audit.jsonl', 'audit.1.jsonl', 'audit.2.jsonl', 'audit.3.jsonl', 'audit.lock',
 ];
 

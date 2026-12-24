@@ -13,6 +13,7 @@ Server chỉ nghe trên máy bạn (`http://127.0.0.1:8123/mcp`). Lịch sử b�
 ## Tính năng
 
 - **Local MCP**: Địa chỉ cố định `http://127.0.0.1:8123/mcp`, xác thực bằng Bearer Key, dán cấu hình một lần. Hỗ trợ cả chế độ `stdio`.
+- **Chuyển việc bằng một nút**: Chọn AI, ghi việc cần làm rồi bấm nút. App mở chat mới có sẵn lời nhắn (Claude, ChatGPT / Codex), hoặc gửi thẳng vào một chat có sẵn trong ChatGPT / Codex và Antigravity để AI ở đó làm ngay, không cần dán.
 - **CLI**: Chạy `claude`, `codex` hoặc `agy` (Antigravity CLI) ngay trong ứng dụng, xem output trực tiếp và dừng bất cứ lúc nào. Mỗi lần bàn giao có một task, và trạng thái của task theo sát kết quả: xong, lỗi hoặc đã dừng.
 - **Checkpoint**: AI lưu trạng thái ca làm việc (`save_checkpoint`) để AI kế tiếp nắm bối cảnh bằng một lệnh (`get_handoff_context`).
 - **Audit Log**: Theo dõi mọi tool MCP mà AI đã gọi: thời gian, trạng thái, đường dẫn. Nội dung lệnh và đoạn mã chỉ được lưu khi bạn bật.
@@ -65,6 +66,14 @@ Muốn quay lại v1.0.0, hãy chép các bản sao lưu trên về chỗ cũ tr
 - Tool này tắt mặc định. App hỏi xác nhận khi bạn bật và hiện nhãn “Shell đang bật” trên thanh trên cùng.
 - Lệnh chỉ nhận các biến môi trường thông dụng như `PATH` và `TEMP`, nên không thấy API key đang đặt trong phiên Windows. Thêm tên biến vào `MCP_SHELL_ENV_ALLOW` nếu cần.
 
+**Gửi thẳng vào chat** chỉ chạy khi bạn bấm nút trong app:
+
+- Không có tool MCP nào cho AI gửi vào chat, và AI không đọc hay ghi được hộp thư của phần này qua các tool file.
+- Danh sách chat xếp theo thư mục. App hỏi lại nếu bạn chọn chat của thư mục khác.
+- Lời nhắn vào chat như chính bạn gõ, nên AI làm theo với quyền mà chat đó đang có.
+- Với Antigravity, app cài một plugin nhỏ khi bạn bật tính năng này, và gỡ plugin khi bạn tắt. Cấu hình có sẵn của Antigravity giữ nguyên.
+- Tên chat chỉ hiện trong app, không gửi đi đâu.
+
 **Kết nối**:
 
 - Server từ chối khởi động nếu host không phải `127.0.0.1` / `::1` / `localhost`, nếu tắt xác thực, hoặc nếu còn dùng khóa mẫu.
@@ -84,6 +93,7 @@ Muốn quay lại v1.0.0, hãy chép các bản sao lưu trên về chỗ cũ tr
 | `HANDOFF.md` | Bản đọc nhanh, tự tạo lại sau mỗi lần lưu |
 | `audit*.jsonl` | Audit Log |
 | `backups\` | Bản sao trước khi nâng cấp |
+| `courier\` | Lời nhắn đang chờ Antigravity nhận, xóa ngay sau khi gửi |
 
 Desktop, server HTTP và mọi server `stdio` cùng đọc và ghi một file `hub.json`. Mỗi lần ghi có khóa liên tiến trình, đọc lại bản mới nhất rồi thay file trong một bước. Nếu file bị hỏng, app dừng ghi, báo lỗi và cho phép khôi phục.
 
@@ -124,6 +134,7 @@ ai-handoff-mcp/
 │   ├── src/main.rs              # Cửa sổ, khay hệ thống, chế độ --headless cho kiểm thử
 │   ├── src/backend.rs           # Trạng thái app, vòng đời MCP server
 │   ├── src/backend/             # API nội bộ của giao diện, luồng bàn giao
+│   ├── src/chats.rs, courier.rs # Gửi thẳng vào chat của Codex và Antigravity
 │   ├── src/hub.rs, storage.rs   # Lịch sử dùng chung với server
 │   ├── src/pipeline.rs          # Chạy CLI
 │   └── ui/index.html            # Giao diện (không dùng CDN)
@@ -131,14 +142,22 @@ ai-handoff-mcp/
 │   ├── server.mjs               # HTTP / stdio
 │   ├── config.mjs, runtime.mjs  # Đọc .env và theo dõi thay đổi khi đang chạy
 │   ├── hub-store.mjs, storage.mjs, project-scope.mjs
+│   ├── antigravity.mjs          # Đọc danh sách chat và đưa tin, chạy bên trong Antigravity
 │   ├── sandbox.mjs, audit.mjs, dashboard.mjs, launcher.mjs
 │   └── tools-fs.mjs, tools-hub.mjs, tools-shell.mjs
 ├── tests/verify.mjs             # Kiểm thử server
 ├── tests/integration.mjs        # Kiểm thử desktop + MCP
 ├── scripts/build-release.ps1    # Đóng gói và kiểm thử gói
 ├── HUONG-DAN.md                 # Hướng dẫn sử dụng từng bước
+├── THIRD-PARTY-NOTICES.md       # Ghi công và giấy phép của bên thứ ba
 └── CHANGELOG.md
 ```
+
+---
+
+## Ghi công
+
+Phần gửi thẳng vào chat dựa trên [Ui_Nexus_Agent](https://github.com/khangvicky/Ui_Nexus_Agent) của **vuKhang (khangvicky)**, giấy phép MIT. Chi tiết những gì được dùng và đã sửa: [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).
 
 ---
 

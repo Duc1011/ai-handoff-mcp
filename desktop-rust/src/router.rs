@@ -407,6 +407,62 @@ pub fn launch_app_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Whether an app on this computer opens links that start with `scheme:`. Without this question Windows
+/// would offer the user to look for one in the Store.
+#[cfg(windows)]
+pub fn opens_links(scheme: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME};
+    let mut name = [0u16; 512];
+    let mut length = name.len() as u32;
+    let scheme = wide(scheme);
+    // SAFETY: the texts end with 0, and `length` is the size of `name`.
+    let found = unsafe {
+        AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME, scheme.as_ptr(), std::ptr::null(), name.as_mut_ptr(), &mut length)
+    };
+    found == 0 && length > 1
+}
+
+/// Open a link in the app that is registered for it.
+#[cfg(windows)]
+pub fn open_link(link: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let (open, link) = (wide("open"), wide(link));
+    // Windows can start an app through COM here, which wants a thread that is set up for it.
+    let code = std::thread::spawn(move || {
+        // SAFETY: the texts end with 0 and outlive the call; COM is closed only if it was opened.
+        unsafe {
+            let com = CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+            let code = ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), link.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+            if com >= 0 {
+                CoUninitialize();
+            }
+            code as isize
+        }
+    });
+    match code.join() {
+        Ok(code) if code > 32 => Ok(()),
+        Ok(code) => Err(format!("Windows không mở được liên kết (mã {})", code)),
+        Err(_) => Err("Windows không mở được liên kết".to_string()),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn opens_links(_scheme: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn open_link(_link: &str) -> Result<(), String> {
+    Err("chỉ mở được liên kết trên Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

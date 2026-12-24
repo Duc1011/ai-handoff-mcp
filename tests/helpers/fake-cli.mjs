@@ -5,9 +5,13 @@
  * control file: "ok" prints a line and exits 0, "fail" exits 3, "hang" keeps running. As "agy" it is as
  * strict as Google's documentation and change log describe the real one, and it also knows "refused"
  * (needed a permission), "signed-out" and "old" (a version before --input-format).
+ *
+ * As "codex" it also has `app-server` and `queue`, with the answers of codex-cli 0.180.0 for the chats in
+ * chats.json; "old" is a version before `queue`.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 
 const [, , name = 'cli', ...args] = process.argv;
 
@@ -28,6 +32,12 @@ try {
 } catch {
   // No control file: default to "ok".
 }
+
+if (name === 'codex' && args[0] === 'app-server') {
+  await answerAsAppServer();
+  process.exit(0);
+}
+if (name === 'codex' && args[0] === 'queue') process.exit(queueAsCodex());
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -51,6 +61,62 @@ if (name === 'agy') {
   process.exitCode = 3;
 } else {
   console.log(`FAKE_CLI ${name} finished SENTINEL_CLI_OUTPUT`);
+}
+
+function codexChats() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(outDir, 'chats.json'), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+/** JSON-RPC over stdin and stdout, one message per line, until stdin is closed. */
+async function answerAsAppServer() {
+  let ready = false;
+  for await (const line of readline.createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    const answer = (message) => console.log(JSON.stringify({ id, ...message }));
+    if (method === 'initialize') {
+      if (!params?.clientInfo?.name) answer({ error: { code: -32600, message: 'Invalid request: missing field `clientInfo`' } });
+      answer({ result: { userAgent: 'fake/0.180.0', codexHome: outDir, platformFamily: 'unix', platformOs: 'linux' } });
+    } else if (method === 'initialized') {
+      ready = true;
+      console.log(JSON.stringify({ method: 'remoteControl/status/changed', params: { status: 'disabled' } }));
+    } else if (!ready) {
+      answer({ error: { code: -32600, message: 'Not initialized' } });
+    } else if (method === 'thread/list') {
+      const chats = codexChats()
+        .filter((chat) => !params.cwd || chat.cwd === params.cwd)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, params.limit ?? 25);
+      answer({ result: { data: chats, nextCursor: null } });
+    } else {
+      answer({ error: { code: -32601, message: `Invalid request: unknown variant \`${method}\`` } });
+    }
+  }
+}
+
+function queueAsCodex() {
+  if (mode === 'old') {
+    console.error("error: unexpected argument '--thread' found\n\nUsage: codex [OPTIONS] [PROMPT]");
+    return 2;
+  }
+  const [, threadFlag, chat, messageFlag, prompt, ...rest] = args;
+  if (threadFlag !== '--thread' || messageFlag !== '--message' || !prompt || rest.length) {
+    console.error(`error: unexpected arguments: ${JSON.stringify(args)}`);
+    return 2;
+  }
+  console.error('WARNING: proceeding, even though we could not create PATH aliases');
+  if (!codexChats().some((known) => known.id === chat)) {
+    const why = `invalid thread-store request: no rollout found for thread id ${chat} (code -32603)`;
+    console.error(`Error: failed to queue session message: thread/queue/add failed: failed to read thread: ${why}`);
+    return 1;
+  }
+  const call = { name, args: ['queue', chat], cwd: process.cwd(), prompt, pid: process.pid };
+  fs.writeFileSync(path.join(outDir, `call-${Date.now()}-${process.pid}.json`), JSON.stringify(call));
+  console.log(`Queued message 019e60fc-ffff-7c21-9596-980fe97225ba for thread ${chat}.`);
+  return 0;
 }
 
 /** The prompt that the real agy would see. Ends the program where the real one refuses the command line. */

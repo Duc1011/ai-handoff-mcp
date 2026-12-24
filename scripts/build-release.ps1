@@ -22,7 +22,7 @@ $BuiltExe = Join-Path $Root 'desktop-rust/target/release/ai-handoff-mcp-app.exe'
 $ExeName = 'AI-Handoff-MCP.exe'
 $RootFiles = @(
     'package.json', 'package-lock.json', 'start.ps1', 'setup.ps1', '.env.example',
-    'README.md', 'HUONG-DAN.md', 'CHANGELOG.md', 'LICENSE'
+    'README.md', 'HUONG-DAN.md', 'CHANGELOG.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md'
 )
 $Npm = (Get-Command 'npm.cmd', 'npm' -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 
@@ -58,7 +58,10 @@ if ($CargoVersion -ne $Version) {
 }
 Write-Host "Building $Name from $Root" -ForegroundColor Green
 
-if (-not (Test-Path -LiteralPath (Join-Path $Root 'node_modules/zod'))) {
+# The tests must run with the same packages as the release: install them if one is missing or has another version.
+$SamePackages = 'const at = process.argv[1]; try { const wanted = require(at + ''/package-lock.json'').packages; for (const name in wanted) if (name && !wanted[name].optional && require(at + ''/'' + name + ''/package.json'').version !== wanted[name].version) throw 0 } catch { process.exitCode = 1 }'
+& node -e $SamePackages $Root
+if ($LASTEXITCODE -ne 0) {
     Push-Location -LiteralPath $Root
     try { Invoke-Checked 'Installing server packages for the tests' { & $Npm ci --ignore-scripts --no-audit --no-fund } }
     finally { Pop-Location }
@@ -96,7 +99,7 @@ try {
         ($_.Name -like '.env*' -and $_.Name -ne '.env.example') -or $_.Name -in @('.git', 'hub.json', 'audit.jsonl')
     })
     if ($unexpected.Count -gt 0) { throw "Unexpected files in the package: $($unexpected.FullName -join ', ')" }
-    foreach ($needed in @($ExeName, 'src/server.mjs', 'src/launcher.mjs', 'node_modules/zod/package.json', 'node_modules/@modelcontextprotocol/sdk/package.json')) {
+    foreach ($needed in @($ExeName, 'src/server.mjs', 'src/launcher.mjs', 'src/antigravity.mjs', 'node_modules/zod/package.json', 'node_modules/@modelcontextprotocol/sdk/package.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $Package $needed))) { throw "Missing in the package: $needed" }
     }
     $expected = @(Get-Manifest $Stage)

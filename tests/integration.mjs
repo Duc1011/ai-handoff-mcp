@@ -250,7 +250,9 @@ try {
     const { records } = (await app.raw('GET', '/api/hub/unassigned')).json;
     assert.equal(records.length, 5);
     const picked = records.map(({ kind, id }) => ({ kind, id }));
-    assert.equal((await app.post('/api/hub/assign', { records: picked })).assigned, 5);
+    const elsewhere = path.join(path.dirname(A), 'another');
+    assert.equal((await app.raw('POST', '/api/hub/assign', { records: picked, projectDir: elsewhere })).status, 409);
+    assert.equal((await app.post('/api/hub/assign', { records: picked, projectDir: A })).assigned, 5);
     const after = await mcp.call('get_handoff_context', { projectDir: A });
     assert.deepEqual(after.activeTasks.map((t) => [t.id, t.title]), [[2, 'Viết module lưu trữ']]);
     assert.equal(after.brief.title, 'Dự án mẫu');
@@ -304,7 +306,10 @@ try {
     await stdio.call('save_checkpoint', { ai: 'claude', summary: 'of A' });
     await app.selectProject(B);
     await stdio.call('save_checkpoint', { ai: 'claude', summary: 'of B' });
-    await app.post('/api/data/clear', { scope: 'project' });
+    // The question in the window was about A, and meanwhile B was opened.
+    const stale = await app.raw('POST', '/api/data/clear', { scope: 'project', projectDir: A });
+    assert.deepEqual([stale.status, app.hubOnDisk().checkpoints.length], [409, 2], stale.text);
+    await app.post('/api/data/clear', { scope: 'project', projectDir: B });
     assert.deepEqual(app.hubOnDisk().checkpoints.map((c) => c.summary), ['of A']);
     assert.equal((await stdio.call('get_handoff_context')).latestCheckpoint, null);
     assert.ok((await app.state()).audit.length > 0);
@@ -613,6 +618,157 @@ try {
     } finally {
       ws.installFakeCli('agy');
     }
+    await app.quit();
+  });
+
+  await test('a handoff goes straight into the chosen Codex chat, and only there', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('chat-a'), ws.project('chat-b')];
+    const id = (n) => `019e60fc-0518-7c21-9596-980fe972250${n}`;
+    const chat = (n, cwd, more = {}) => ({ id: id(n), name: null, preview: '', cwd, updatedAt: 1798100000 + n, parentThreadId: null, ephemeral: false, ...more });
+    ws.setCodexChats([
+      chat(1, A, { name: 'Sửa lỗi đăng nhập' }),
+      chat(2, path.join(A, 'src'), { preview: 'Dòng đầu\ndòng hai' }),
+      chat(3, B, { name: 'Dự án khác' }),
+      chat(4, A, { name: 'Của AI con', parentThreadId: id(1) }),
+    ]);
+    ws.clearCliCalls();
+    await app.selectProject(A);
+    await app.waitServer();
+
+    const { chats, newChat, problem } = await app.post('/api/chats', { ai: 'chatgpt' });
+    assert.deepEqual(chats.map((c) => [c.id, c.title, c.folder, c.here]), [
+      [id(3), 'Dự án khác', B, false],
+      [id(2), 'Dòng đầu', path.join(A, 'src'), true],
+      [id(1), 'Sửa lỗi đăng nhập', A, true],
+    ]);
+    assert.deepEqual([newChat, problem, chats[2].updatedAt], [false, null, '2026-12-24T08:13:21Z']);
+    assert.deepEqual((await app.post('/api/chats', { ai: 'claude' })).chats, []);
+    const brief = await app.post('/api/chats', { ai: 'chatgpt', list: false });
+    assert.deepEqual([brief.listed, brief.chats, brief.projectDir], [false, [], A], 'the list only when it is needed');
+
+    // A window that still shows another project must not send this one's work.
+    const stale = await app.raw('POST', '/api/handoff/switch', { targetAi: 'chatgpt', chat: id(1), instruction: 'x', projectDir: B });
+    assert.deepEqual([stale.status, /đã đổi sang chat-a/.test(stale.text)], [409, true], stale.text);
+    const steps = [{ ai: 'codex', instruction: 'x' }];
+    assert.equal((await app.raw('POST', '/api/pipeline/start', { workingDir: A, goal: 'x', steps, projectDir: B })).status, 409);
+    assert.deepEqual(ws.cliCalls(), []);
+
+    const instruction = 'Sửa "lỗi" đăng nhập & 100% %PATH%\ndòng hai';
+    const res = await app.post('/api/handoff/switch', { targetAi: 'chatgpt', mode: 'custom', instruction, chat: id(1), chatTitle: 'Sửa lỗi đăng nhập', projectDir: A });
+    assert.deepEqual([res.ok, res.unsure, res.usedChannel, res.pipelineStarted], [true, false, 'chat', false], JSON.stringify(res));
+    assert.match(res.message, /“Sửa lỗi đăng nhập”/);
+    const [call, ...others] = ws.cliCalls();
+    assert.deepEqual([call.args, call.prompt, others], [['queue', id(1)], res.prompt, []], 'the whole message, once');
+    assert.ok(call.prompt.includes(instruction) && call.prompt.includes(`Task bàn giao: #${res.taskId}`));
+    assert.ok(/làm đúng yêu cầu cụ thể/.test(call.prompt) && !/review/i.test(call.prompt), 'nothing else is asked for');
+
+    // The AI in that chat finds the task open, and the log says what happened without the content.
+    const mcp = await app.mcp();
+    const { activeTasks } = await mcp.call('get_handoff_context', { projectDir: A });
+    assert.deepEqual(activeTasks.map((t) => [t.id, t.status, t.nextSteps]), [[res.taskId, 'pending', instruction]]);
+    const { audit } = await app.state();
+    const entry = audit.find((e) => e.tool === 'send_to_chat');
+    assert.deepEqual([entry.ok, entry.args], [true, { ai: 'chatgpt', chat: id(1), taskId: res.taskId, projectDir: A }]);
+    assert.ok(!JSON.stringify(audit).includes('dòng hai'));
+    await app.quit();
+  });
+
+  await test('a message that did not reach the chosen chat starts nothing else', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('chat-refused');
+    const id = '019e60fc-0518-7c21-9596-980fe9722501';
+    await app.selectProject(A);
+    ws.clearCliCalls();
+    const send = (more) => app.post('/api/handoff/switch', { targetAi: 'chatgpt', mode: 'review', instruction: 'x', chat: id, ...more });
+
+    ws.setCodexChats([]);
+    const gone = await send({ chatTitle: 'Chat cũ' });
+    assert.deepEqual([gone.ok, gone.usedChannel, gone.attempts.map((a) => a.channel)], [false, null, ['chat', 'app']]);
+    assert.match(gone.message, /^Chưa gửi được vào chat “Chat cũ”: không còn thấy chat này/);
+    ws.setCodexChats([{ id, name: 'Có', cwd: A, updatedAt: 1 }]);
+    ws.setCliMode('old');
+    assert.match((await send()).message, /cần từ bản 0\.149/);
+    ws.setCliMode('ok');
+    assert.match((await send({ targetAi: 'gemini' })).message, /chưa bật gửi thẳng vào chat Antigravity/);
+    assert.deepEqual(ws.cliCalls(), [], 'no CLI may take over what was meant for a chat');
+    const tasks = app.hubOnDisk().tasks;
+    assert.deepEqual(tasks.map((t) => t.status), ['failed', 'failed', 'failed']);
+    assert.match(tasks[0].notes.at(-1).note, /không còn thấy chat này/);
+
+    for (const [targetAi, chat] of [['chatgpt', '--last'], ['chatgpt', '../x'], ['claude', id], ['gemini', 'new']]) {
+      const res = await app.raw('POST', '/api/handoff/switch', { targetAi, chat, instruction: 'x' });
+      assert.equal(res.status, 400, `${targetAi} ${chat}: ${res.text}`);
+    }
+    assert.equal(app.hubOnDisk().tasks.length, 3, 'a wrong request makes no task');
+    // A new chat is a way to open the app, so without the app the CLI takes over as usual.
+    const fresh = await send({ targetAi: 'claude', chat: 'new' });
+    assert.deepEqual([fresh.usedChannel, fresh.attempts.map((a) => a.channel)], ['cli', ['app', 'cli']]);
+    await app.waitPipeline();
+    await app.quit();
+  });
+
+  await test('a handoff goes into the chosen Antigravity chat through a plugin that the user turns on', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('agy-chat-a'), ws.project('agy-chat-b')];
+    const id = (n) => `11111111-2222-4333-8444-00000000000${n}`;
+    await app.selectProject(A);
+    const listed = () => app.post('/api/chats', { ai: 'gemini' });
+    assert.equal((await listed()).courier, 'absent');
+    const refused = await app.raw('POST', '/api/courier', { on: true });
+    assert.deepEqual([refused.status, /Không thấy Antigravity/.test(refused.text)], [409, true]);
+
+    const antigravity = await ws.antigravity([
+      { id: id(1), title: 'Phân tích dữ liệu', at: '2026-12-24T01:00:00Z', folder: A },
+      { id: id(2), title: 'Dự án khác', at: '2026-12-24T02:00:00Z', folder: B },
+      { id: id(3), title: 'Của AI con', at: '2026-12-24T03:00:00Z', folder: A, parent: id(1) },
+      { id: id(4), title: 'Chưa có tin nào', at: '2026-12-24T04:00:00Z', folder: A, steps: 0 },
+    ]);
+    const kept = path.join(ws.home, '.gemini', 'config', 'config.json');
+    fs.writeFileSync(kept, '{ "sidecars": { "mine": { "enabled": true } } }');
+    assert.deepEqual([(await listed()).courier, fs.existsSync(antigravity.plugins)], ['off', false], 'nothing is installed unasked');
+    assert.equal((await app.post('/api/courier', { on: true })).courier, 'asleep');
+    assert.deepEqual([(await listed()).chats, (await app.raw('GET', '/api/connections')).json.courier], [[], 'asleep']);
+
+    const courier = antigravity.open('ai-handoff-mcp', 'courier');
+    await waitFor(async () => (await listed()).courier === 'ready', { what: 'the courier to sign on' });
+    const { chats, problem } = await listed();
+    assert.equal(problem, null);
+    if (antigravity.hasIndex) {
+      assert.deepEqual(chats.map((c) => [c.id, c.title, c.folder, c.here]), [[id(2), 'Dự án khác', B, false], [id(1), 'Phân tích dữ liệu', A, true]]);
+    } else {
+      assert.ok(chats.some((c) => c.id === id(1) && c.title === 'Phân tích dữ liệu' && !c.here), 'without node:sqlite: titles only');
+    }
+
+    const send = (chat, instruction) => app.post('/api/handoff/switch', { targetAi: 'gemini', mode: 'review', instruction, chat, chatTitle: 'X' });
+    const text = 'Xem "file" này & 100%\n\\cuối\\ dòng \\"';
+    const res = await send(id(1), text);
+    assert.deepEqual([res.ok, res.usedChannel], [true, 'chat'], JSON.stringify(res));
+    assert.deepEqual(antigravity.sent(), [{ chat: id(1), text: res.prompt, asUser: true }]);
+    assert.ok(res.prompt.includes(text));
+
+    const unknown = await send(id(9), 'x');
+    assert.deepEqual([unknown.ok, /không gửi|not found/.test(unknown.message)], [false, true], unknown.message);
+    antigravity.know({ flags: false });
+    assert.equal((await send(id(1), 'bản cũ')).ok, true);
+    assert.deepEqual(antigravity.sent().map((m) => m.asUser), [true, false], 'an older version does not know the flag');
+
+    // Without an answer nobody can tell, so the app neither claims success nor tries another way.
+    antigravity.know({ flags: true, silent: true });
+    const silent = await send(id(1), 'im lặng');
+    assert.deepEqual([silent.ok, silent.unsure, silent.usedChannel, silent.attempts.map((a) => a.channel)], [false, true, null, ['chat']]);
+    assert.match(silent.message, /^Chưa chắc lời nhắn đã tới chat “X”.*xem chat đó trước khi gửi lại/);
+    assert.equal(app.hubOnDisk().tasks.at(-1).status, 'pending', 'the AI can still take it');
+
+    // No AI may write to a chat by itself, and turning it off ends the courier and leaves no trace.
+    const mcp = await app.mcp();
+    await assert.rejects(mcp.call('write_file', { path: path.join(app.dataDir, 'courier', 'inbox', 'x.json'), content: '{}' }));
+    assert.ok(!(await mcp.tools()).some((name) => /chat|send/.test(name)));
+    assert.equal((await app.post('/api/courier', { on: false })).courier, 'off');
+    await waitFor(() => courier.exitCode !== null, { what: 'the courier to end' });
+    assert.equal(courier.exitCode, 0, courier.log);
+    await waitFor(() => !fs.existsSync(path.join(antigravity.plugins, 'ai-handoff-mcp')), { what: 'the plugin folder to go' });
+    assert.equal(fs.readFileSync(kept, 'utf8'), '{ "sidecars": { "mine": { "enabled": true } } }');
     await app.quit();
   });
 

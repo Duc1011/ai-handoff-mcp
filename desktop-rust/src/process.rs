@@ -1,6 +1,6 @@
 //! Starting, reading and ending other programs.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -50,12 +50,29 @@ pub fn kill_and_reap(child: &mut Child) {
     }
 }
 
+/// Why a command gave no output.
+#[derive(Debug)]
+pub enum NoOutput {
+    NotStarted(io::Error),
+    /// It was ended after the time limit, and may have done its work or not.
+    TooSlow,
+}
+
 /// Run a short command without a window. Returns nothing if it cannot start or does not end in time, so
 /// that one stuck program cannot hold up the app.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    run_within(cmd, limit).ok()
+}
+
+/// The same, for a command where it matters why there is no output.
+pub fn run_within(cmd: &mut Command, limit: Duration) -> Result<Output, NoOutput> {
     let deadline = Instant::now() + limit;
-    let mut child =
-        hide_window(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut child = hide_window(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(NoOutput::NotStarted)?;
     let (stdout, stderr) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
     let status = loop {
         match child.try_wait() {
@@ -63,13 +80,13 @@ pub fn output_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
             _ => {
                 kill_and_reap(&mut child);
-                return None;
+                return Err(NoOutput::TooSlow);
             }
         }
     };
     // Something it left running can keep a pipe open: do not wait for that.
     let collect = |bytes: Receiver<Vec<u8>>| bytes.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
-    Some(Output { status, stdout: collect(stdout), stderr: collect(stderr) })
+    Ok(Output { status, stdout: collect(stdout), stderr: collect(stderr) })
 }
 
 fn read_all(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
@@ -116,6 +133,6 @@ mod tests {
         let started = Instant::now();
         let stuck = output_within(&mut shell("exec sleep 30", "ping -n 30 127.0.0.1"), Duration::from_millis(300));
         assert!(stuck.is_none() && started.elapsed() < Duration::from_secs(15));
-        assert!(output_within(&mut Command::new("no-such-program-here"), limit).is_none());
+        assert!(matches!(run_within(&mut Command::new("no-such-program-here"), limit), Err(NoOutput::NotStarted(_))));
     }
 }

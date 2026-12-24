@@ -861,14 +861,6 @@
   }
   .instruction-box::placeholder { color: #5f718d; }
 
-  .action-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding-top: 2px;
-  }
   .action-left {
     display: flex;
     flex-wrap: wrap;
@@ -903,10 +895,25 @@
     border-color: var(--accent-border);
     color: #dbeafe;
   }
-  .channel-hint {
+  .step-no {
+    display: inline-grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    margin-right: 8px;
+    border-radius: 50%;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-bg);
+    color: #dbeafe;
     font-size: 11.5px;
-    color: var(--muted);
+    font-weight: 700;
   }
+  .way-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .chat-row { display: flex; flex: 1 1 280px; align-items: center; gap: 8px; min-width: 0; }
+  .chat-row .select { flex: 1 1 auto; max-width: 480px; width: auto; min-width: 0; text-overflow: ellipsis; }
+  /* What the button will do, in one or two sentences. */
+  .way-hint { flex: 1 1 280px; font-size: 13px; line-height: 1.5; color: var(--text-soft); }
+  .way-hint.warn { color: #fde68a; }
 
   .submit-row {
     display: flex;
@@ -1277,6 +1284,23 @@
     overflow-x: auto;
     white-space: nowrap;
   }
+
+  .courier-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .courier-row p { margin: 2px 0 0; font-weight: 400; }
+  .courier-side { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .credit { margin: 9px 0 0; font-size: 11.5px; color: var(--muted); }
+  .credit a { color: #93c5fd; }
 
   details.guide-card {
     background: var(--bg-elev);
@@ -1678,19 +1702,22 @@
   </section>
 
   <!-- Section 2: Next AI Picker & Specific Instruction -->
-  <section class="card card-hero" aria-label="Chọn AI tiếp theo và giao yêu cầu">
+  <section class="card card-hero" aria-label="Chuyển việc cho AI khác">
     <div class="card-head">
       <div class="card-title-group">
-        <h2 class="card-title">Chọn AI tiếp theo &amp; Giao yêu cầu cụ thể</h2>
+        <h2 class="card-title">Chuyển việc cho AI khác</h2>
         <span class="card-sub">Lời nhắn và nội dung AI đọc sẽ được gửi tới nhà cung cấp của AI bạn chọn</span>
       </div>
     </div>
 
-    <div class="ai-select-grid" id="aiSelectGrid" role="radiogroup" aria-label="Chọn AI tiếp theo"></div>
+    <div class="instruction-wrap">
+      <div class="instruction-label" id="aiSelectLabel"><span class="step-no">1</span>Chọn AI</div>
+      <div class="ai-select-grid" id="aiSelectGrid" role="radiogroup" aria-labelledby="aiSelectLabel"></div>
+    </div>
 
     <div class="instruction-wrap">
       <div class="instruction-head">
-        <label class="instruction-label" for="instructionInput">Bạn muốn AI này làm gì?</label>
+        <label class="instruction-label" for="instructionInput"><span class="step-no">2</span>Bạn muốn AI này làm gì?</label>
         <div class="mode-row" id="modeChips">
           <button type="button" class="mode-chip active" data-mode="review">🔍 Review dự án</button>
           <button type="button" class="mode-chip" data-mode="continue">▶ Làm tiếp phần còn lại</button>
@@ -1700,27 +1727,30 @@
       <textarea
         id="instructionInput"
         class="instruction-box"
-        placeholder="Nhập yêu cầu cụ thể cho AI tiếp theo (ví dụ: Kiểm tra lại hàm xử lý đăng nhập, chạy test và báo cáo lỗi còn tồn đọng)..."
       ></textarea>
-    </div>
-
-    <div class="action-bar">
       <div class="action-left">
         <button type="button" id="btnPickImages" class="btn btn-sm">🖼 Đính kèm ảnh</button>
         <div id="attachedImagesList" class="img-chips"></div>
-      </div>
-      <div class="action-left">
-        <div class="channel-toggle" role="group" aria-label="Kênh chuyển tiếp">
-          <button type="button" class="ch-mode-btn active" data-channel-mode="app-cli">App → CLI</button>
-          <button type="button" class="ch-mode-btn" data-channel-mode="direct-cli">Chạy thẳng CLI</button>
-        </div>
       </div>
     </div>
 
     <div id="imageWarning" class="banner warn hidden"></div>
 
+    <div class="way-row">
+      <div class="instruction-label" id="wayLabel"><span class="step-no">3</span>Gửi vào đâu?</div>
+      <div class="channel-toggle" role="group" aria-labelledby="wayLabel">
+        <button type="button" class="ch-mode-btn active" data-way="new">Chat mới</button>
+        <button type="button" class="ch-mode-btn" data-way="chat">Chat có sẵn</button>
+        <button type="button" class="ch-mode-btn" data-way="cli">Chạy ngầm (CLI)</button>
+      </div>
+      <div id="chatRow" class="chat-row hidden">
+        <select id="chatSelect" class="select" aria-label="Chat nhận lời nhắn"></select>
+        <button type="button" id="btnReloadChats" class="btn btn-sm" title="Tìm lại các chat" aria-label="Tìm lại các chat">🔄</button>
+      </div>
+    </div>
+
     <div class="submit-row">
-      <div id="channelModeHint" class="channel-hint">Ưu tiên mở App + chép sẵn lệnh gọi Checkpoint, lỗi thì tự chuyển sang CLI.</div>
+      <div id="wayHint" class="way-hint" aria-live="polite"></div>
       <button type="button" id="btnSwitchSubmit" class="btn btn-claude btn-switch-main">Chuyển sang Claude →</button>
     </div>
 
@@ -1936,6 +1966,13 @@
           </div>
           <p class="muted-text">Bấm <strong>Tự kết nối</strong>: app sao lưu file cấu hình cũ rồi chỉ thêm mục <code>ai-handoff</code>, không cần quyền admin. Muốn dán tay thì mở từng mục.</p>
           <div id="guidesContainer"></div>
+          <div id="courierRow" class="courier-row hidden">
+            <div>Gửi thẳng vào chat Antigravity
+              <p id="courierNote" class="muted-text"></p>
+            </div>
+            <div class="courier-side"><span id="courierBadge" class="badge"></span><button type="button" id="btnCourier" class="btn btn-xs"></button></div>
+          </div>
+          <p class="credit">Phần gửi thẳng vào chat dựa trên <a href="https://github.com/khangvicky/Ui_Nexus_Agent" target="_blank" rel="noreferrer">Ui_Nexus_Agent</a> của vuKhang (khangvicky), giấy phép MIT.</p>
         </div>
       </div>
 
@@ -2142,7 +2179,7 @@
     chatgpt: { id: 'chatgpt', name: 'ChatGPT', cardTitle: 'ChatGPT / Codex', btnLabel: 'Chuyển sang ChatGPT / Codex →' },
     gemini: { id: 'gemini', name: 'Gemini', cardTitle: 'Gemini / Antigravity', btnLabel: 'Chuyển sang Gemini / Antigravity →' }
   };
-  var CHANNEL_LABEL = { app: 'App', cli: 'CLI' };
+  var CHANNEL_LABEL = { app: 'App', cli: 'CLI', chat: 'Chat' };
   var MODE_PRESETS = {
     review: 'Đọc checkpoint mới nhất và review dự án, góp ý cụ thể các điểm cần lưu ý.',
     continue: 'Đọc checkpoint mới nhất để nắm tiến độ, sau đó làm tiếp phần công việc còn lại và chạy kiểm thử nếu phù hợp.',
@@ -2179,8 +2216,9 @@
   // Main workspace state (never overwritten by polling)
   var selectedTargetAi = 'claude';
   var selectedMode = 'review';
-  var channelMode = 'app-cli'; // 'app-cli' | 'direct-cli'
-  var channelModeLockedUntil = 0;
+  // "Gửi vào đâu?": 'new' a new chat, 'chat' one that exists, 'cli' none, the AI runs in the background.
+  var sendWay = 'new';
+  var sendWayLockedUntil = 0;
   var attachedImages = []; // [{ path, problem }], problem: why the AI cannot open it, or null
   var lastSwitchResult = null;
   var lastPromptText = '';
@@ -2205,6 +2243,13 @@
   var lastGuidesSig = '';
   var connections = [];
   var connecting = false;
+
+  // The existing chat picked for each AI, and what there is to pick from. Both belong to one project.
+  var chatChoice = {};
+  var chatLists = {};
+  var chatsOfProject = '';
+  var chatsLoading = {};
+  var courierState = '';
   var lastAuditSig = '';
   var lastServerLogSig = '';
   var lastPlProgressSig = '';
@@ -2687,36 +2732,231 @@
       btns[b].addEventListener('click', function () {
         selectedTargetAi = this.getAttribute('data-select-ai');
         renderAiCards(true);
-        syncSubmitButton();
+        renderSendWay();
+        loadChats();
       });
     }
+  }
+
+  /** The mode whose ready-made text is in `text`, or ''. */
+  function presetIn(text) {
+    return Object.keys(MODE_PRESETS).filter(function (mode) { return text.indexOf(MODE_PRESETS[mode]) >= 0; })[0] || '';
+  }
+
+  /** What the user typed is the job. The mode only counts with its own text, or with none. */
+  function currentMode() {
+    var text = el('instructionInput').value.trim();
+    return text ? presetIn(text) || 'custom' : selectedMode;
   }
 
   function syncModeChips() {
     var mBtns = document.querySelectorAll('[data-mode]');
     for (var i = 0; i < mBtns.length; i++) {
-      mBtns[i].classList.toggle('active', mBtns[i].getAttribute('data-mode') === selectedMode);
+      mBtns[i].classList.toggle('active', mBtns[i].getAttribute('data-mode') === currentMode());
     }
+    var unasked = { review: 'review dự án', continue: 'làm tiếp phần còn lại', improve: 'tối ưu lại phần vừa làm' }[selectedMode];
+    var placeholder = 'Để trống thì AI sẽ ' + unasked + '. Muốn việc khác thì gõ vào đây, ví dụ: sửa lỗi đăng nhập rồi chạy lại test.';
+    if (el('instructionInput').placeholder !== placeholder) el('instructionInput').placeholder = placeholder;
   }
 
-  function syncChannelModeControls() {
-    var btns = document.querySelectorAll('[data-channel-mode]');
+  // -- "Gửi vào đâu?" --------------------------------------------------------
+
+  function chatsOf(ai) { return (chatLists[ai] && chatLists[ai].chats) || []; }
+
+  /** The existing chat that the next handoff goes into, or null. */
+  function pickedChat() {
+    if (sendWay !== 'chat') return null;
+    var id = chatChoice[selectedTargetAi];
+    return chatsOf(selectedTargetAi).filter(function (chat) { return chat.id === id; })[0] || null;
+  }
+
+  /** Claude's chats cannot be listed. For the others it starts a program, so only when it is needed. */
+  function needsList() { return sendWay === 'chat' && selectedTargetAi !== 'claude'; }
+
+  /** What pressing the button does, and what is then left for the user to do. */
+  function describeWay() {
+    var ai = selectedTargetAi;
+    var name = { claude: 'Claude', chatgpt: 'Codex', gemini: 'Antigravity' }[ai];
+    var list = chatLists[ai] || {};
+    if (sendWay === 'cli') return { text: name + ' chạy ngầm ngay trong app này, kết quả hiện ở bên dưới.' };
+    if (!chatLists[ai]) return { text: '' }; // Not known yet.
+    if (pickedChat()) return { text: 'Lời nhắn tự vào chat này và AI làm ngay. Bạn không phải dán hay bấm Enter.' };
+    if (sendWay === 'new' && list.newChat) return { text: 'App mở chat mới trong ' + name + ' với lời nhắn có sẵn. Bạn chỉ cần bấm Enter.' };
+
+    var paste = 'App mở ' + name + ' và chép sẵn lời nhắn. Bạn ' + (sendWay === 'new' ? 'mở chat mới' : 'vào chat muốn dùng') + ', bấm Ctrl+V rồi Enter.';
+    if (!needsList()) return { text: paste };
+    if (list.courier === 'off') return { text: paste, offer: 'Bật tự gửi, khỏi dán…' };
+    if (list.courier === 'outdated') return { text: 'Thư mục app đã đổi nên phải bật lại phần tự gửi vào Antigravity.', offer: 'Bật lại…' };
+    if (list.courier === 'asleep') return { text: 'Chưa thấy chat vì Antigravity chưa mở. Hãy mở nó rồi quay lại đây. Vừa bật tự gửi thì mở lại nó một lần.' };
+    if (!list.listed) return { text: '' };
+    if (list.problem) return { text: 'Chưa lấy được danh sách chat. ' + list.problem + ' ' + paste, warn: true };
+    if (chatsOf(ai).length) return { text: (chatChoice[ai] ? 'Chat bạn chọn không còn trong danh sách. ' : '') + 'Hãy chọn một chat.' };
+    return { text: 'Chưa thấy chat nào trong ' + name + ' (chat phải có ít nhất một tin nhắn). ' + paste };
+  }
+
+  function chatTitle(chat) { return chat.title || 'Chat chưa có tên'; }
+
+  function timeAgo(iso) {
+    var at = new Date(iso).getTime();
+    if (!(at > 0)) return '';
+    var minutes = Math.floor((Date.now() - at) / 60000);
+    if (minutes < 1) return 'vừa xong';
+    if (minutes < 60) return minutes + ' phút trước';
+    if (minutes < 60 * 24) return Math.floor(minutes / 60) + ' giờ trước';
+    if (minutes < 60 * 24 * 31) return Math.floor(minutes / 1440) + ' ngày trước';
+    return new Date(iso).toLocaleDateString('vi-VN');
+  }
+
+  function renderSendWay() {
+    var btns = document.querySelectorAll('[data-way]');
     for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle('active', btns[i].getAttribute('data-channel-mode') === channelMode);
+      var on = btns[i].getAttribute('data-way') === sendWay;
+      btns[i].classList.toggle('active', on);
+      btns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
     }
-    el('channelModeHint').textContent = channelMode === 'direct-cli'
-      ? 'Chạy thẳng CLI ngầm ngay trong ứng dụng kèm output trực tiếp.'
-      : 'Ưu tiên mở App + chép sẵn lệnh gọi Checkpoint, lỗi thì tự chuyển sang CLI.';
+    renderChatSelect();
+
+    var way = describeWay();
+    var hint = el('wayHint');
+    var html = escapeHtml(way.text) + (way.offer ? ' <button type="button" class="btn btn-xs btn-primary" data-courier-on>' + way.offer + '</button>' : '');
+    hint.classList.toggle('warn', Boolean(way.warn));
+    // Not on every refresh: a button that is replaced under the mouse misses its click.
+    if (hint.dataset.shown !== html) {
+      hint.innerHTML = html;
+      hint.dataset.shown = html;
+    }
+    syncSubmitButton();
+  }
+
+  function renderChatSelect() {
+    var ai = selectedTargetAi;
+    var list = chatLists[ai] || {};
+    var chats = chatsOf(ai);
+    var loading = Boolean(chatsLoading[ai]) || !list.listed;
+    el('chatRow').classList.toggle('hidden', !needsList() || (ai === 'gemini' && list.courier !== 'ready'));
+
+    var option = function (value, label) { return '<option value="' + escapeHtml(value) + '">' + escapeHtml(label) + '</option>'; };
+    var group = function (label, members, more) {
+      if (!members.length) return '';
+      return '<optgroup label="' + label + '">' + members.map(function (chat) {
+        var title = chatTitle(chat);
+        if (title.length > 70) title = title.slice(0, 69) + '…';
+        return option(chat.id, [title].concat(more(chat), timeAgo(chat.updatedAt)).filter(Boolean).join(' · '));
+      }).join('') + '</optgroup>';
+    };
+    var picked = pickedChat();
+    var html = (picked ? '' : option('', chats.length ? 'Chọn chat...' : loading ? 'Đang tìm chat...' : 'Chưa thấy chat nào')) +
+      group('Chat của dự án này', chats.filter(function (c) { return c.here; }), function () { return []; }) +
+      group('Chat khác', chats.filter(function (c) { return !c.here; }), function (c) { return [c.folder ? baseName(c.folder) : 'không rõ thư mục']; });
+    // The page refreshes all the time. While the user has the list open, only another list replaces it,
+    // not a new "5 phút trước".
+    var select = el('chatSelect');
+    var content = JSON.stringify([ai, Boolean(picked), chats.map(function (c) { return [c.id, c.title, c.here]; })]);
+    if (select.dataset.content !== content || (document.activeElement !== select && select.dataset.shown !== html)) {
+      select.innerHTML = html;
+      select.dataset.shown = html;
+      select.dataset.content = content;
+    }
+    var value = picked ? picked.id : '';
+    if (select.value !== value) select.value = value;
+    select.disabled = !chats.length;
+    el('btnReloadChats').disabled = Boolean(chatsLoading[ai]);
+  }
+
+  /** Ask again where a handoff to this AI can go. */
+  async function loadChats() {
+    var ai = selectedTargetAi;
+    var list = needsList();
+    var project = getActiveProject();
+    if (!project || !state.channelsScanned || sendWay === 'cli' || chatsLoading[ai]) return;
+    chatsLoading[ai] = true;
+    renderSendWay();
+    var answer;
+    try {
+      answer = await apiPost('/api/chats', { ai: ai, list: list });
+    } catch (e) {
+      answer = { problem: e.message || String(e), chats: [], listed: list };
+    }
+    chatsLoading[ai] = false;
+    if (project !== getActiveProject()) return loadChats();
+    answer.at = Date.now();
+    chatLists[ai] = answer;
+    // The latest chat of this project is offered once. After that only the user changes the choice: when the
+    // chosen chat is missing from a list, nothing is picked, and the button never moves on to another one.
+    var latest = answer.chats.filter(function (chat) { return chat.here; })[0];
+    if (!chatChoice[ai] && latest) chatChoice[ai] = latest.id;
+    renderSendWay();
+    // Meanwhile the user may have asked for the list.
+    if (ai === selectedTargetAi && needsList() && !answer.listed) loadChats();
+  }
+
+  /** Another project has other chats, and a choice made for the old one must not carry over. */
+  function syncChatsWithProject() {
+    var project = getActiveProject();
+    if (!project || !state.channelsScanned) return;
+    if (project !== chatsOfProject) {
+      chatsOfProject = project;
+      chatChoice = {};
+      chatLists = {};
+      renderSendWay();
+    }
+    var list = chatLists[selectedTargetAi];
+    if (!list || (needsList() && !list.listed)) loadChats();
+  }
+
+  function openCourierModal() {
+    openModal({
+      title: 'Cho phép gửi thẳng vào chat Antigravity?',
+      bodyHtml: '<p>App cài một plugin nhỏ tên <strong>AI Handoff MCP</strong> vào Antigravity (thư mục <code>.gemini\\config\\plugins\\ai-handoff-mcp</code>). Khi Antigravity mở, nó chạy nền một tiến trình Node.js để đưa lời nhắn vào chat.</p>' +
+        '<p>Plugin chỉ đưa lời nhắn mà <strong>bạn bấm gửi</strong> trong app này, AI không tự gửi được. Lời nhắn vào chat như chính bạn gõ, nên Antigravity làm theo với quyền mà chat đó đang có.</p>' +
+        '<p>Tắt lại lúc nào cũng được: trong Cài đặt của app, hoặc trong mục Plugins của Antigravity.</p>',
+      confirmText: 'Bật',
+      onConfirm: function () { setCourier(true); }
+    });
+  }
+
+  async function setCourier(on) {
+    try {
+      var res = await apiPost('/api/courier', { on: on });
+      courierState = res.courier;
+      showToast(on ? 'Đã bật. Mở lại Antigravity một lần để plugin chạy.' : 'Đã tắt gửi thẳng vào chat Antigravity.', 'ok');
+    } catch (e) {
+      showToast(e.message || String(e), 'err');
+    }
+    renderCourier();
+    delete chatLists.gemini;
+    if (selectedTargetAi === 'gemini') loadChats();
+  }
+
+  function renderCourier() {
+    var known = {
+      off: ['Đang tắt', 'badge', 'Lời nhắn tự vào chat bạn chọn, không cần dán.'],
+      outdated: ['Cần bật lại', 'badge badge-warn', 'Thư mục app đã đổi so với lúc bật.'],
+      asleep: ['Chờ Antigravity', 'badge badge-info', 'Mở Antigravity để dùng. Nếu vừa bật, hãy mở lại nó một lần.'],
+      ready: ['Sẵn sàng', 'badge badge-ok', 'Trên màn hình chính, chọn Antigravity rồi bấm “Chat có sẵn”.']
+    }[courierState];
+    el('courierRow').classList.toggle('hidden', !known);
+    if (!known) return;
+    var on = courierState === 'asleep' || courierState === 'ready';
+    el('courierBadge').textContent = known[0];
+    el('courierBadge').className = known[1];
+    el('courierNote').textContent = known[2];
+    el('btnCourier').textContent = on ? 'Tắt' : 'Bật…';
+    el('btnCourier').className = 'btn btn-xs' + (on ? '' : ' btn-primary');
   }
 
   function syncSubmitButton() {
     var btn = el('btnSwitchSubmit');
     var meta = AI_META[selectedTargetAi] || AI_META.claude;
-    btn.className = 'btn btn-' + selectedTargetAi + ' btn-switch-main';
-    btn.disabled = Boolean(switchingTarget);
+    var ai = selectedTargetAi;
+    var picked = pickedChat();
+    var looking = needsList() && !(chatLists[ai] && chatLists[ai].listed);
+    var unpicked = needsList() && !picked && chatsOf(ai).length > 0;
+    btn.className = 'btn btn-' + ai + ' btn-switch-main';
+    btn.disabled = Boolean(switchingTarget) || looking || unpicked;
     btn.textContent = switchingTarget
       ? ('⏳ Đang chuyển sang ' + meta.name + '...')
-      : meta.btnLabel;
+      : picked ? 'Gửi vào chat này →' : looking ? 'Đang tìm chat...' : unpicked ? 'Chọn chat trước' : meta.btnLabel;
   }
 
   function renderAttachedImages() {
@@ -2772,9 +3012,11 @@
       attempts = Array.isArray(lastSwitchResult.attempts) ? lastSwitchResult.attempts : [];
       if (lastSwitchResult.usedChannel === 'cli') {
         cls += isCliRunning ? ' info' : (pl && pl.status === 'failed' ? ' err' : (pl && pl.status === 'cancelled' ? ' warn' : ' ok'));
+      } else if (lastSwitchResult.unsure) {
+        cls += ' warn';
       } else if (lastSwitchResult.ok === false) {
         cls += ' err';
-      } else if (attempts.length > 1) {
+      } else if (attempts.some(function (a) { return !a.ok; })) {
         cls += ' warn';
       } else {
         cls += ' ok';
@@ -2805,7 +3047,7 @@
         var a = attempts[i];
         if (i > 0) trailHtml += '<span>→</span>';
         var label = CHANNEL_LABEL[String(a.channel || '').toLowerCase()] || String(a.channel || '?');
-        var reason = a.ok ? 'đã mở' : (a.reason || 'bỏ qua');
+        var reason = a.reason || (a.ok ? 'đã mở' : 'bỏ qua');
         trailHtml += '<span class="attempt-pill ' + (a.ok ? 'ok' : 'fail') + '">' + escapeHtml(label + ' (' + reason + ')') + '</span>';
       }
       trailEl.innerHTML = trailHtml;
@@ -2896,10 +3138,12 @@
         var item = recent[idx];
         selectedTargetAi = ai;
         renderAiCards(true);
-        syncSubmitButton();
         if (item) {
           el('instructionInput').value = 'Tiếp nối bàn giao #' + item.id + ': ' + (item.title || '');
+          syncModeChips();
         }
+        renderSendWay();
+        loadChats();
         el('instructionInput').focus();
         window.scrollTo({ top: 0, behavior: 'smooth' });
         showToast('Đã chọn ' + aiDisplayName(ai) + ' & điền sẵn ngữ cảnh', 'ok');
@@ -3143,8 +3387,11 @@
     try {
       var res = await fetch('/api/connections', { headers: { 'X-App-Token': window.__APP_TOKEN__ || '' } });
       if (!res.ok) return;
-      connections = (await res.json()).connections;
+      var answer = await res.json();
+      connections = answer.connections;
+      courierState = answer.courier;
       renderConnections();
+      renderCourier();
     } catch (e) { /* The next look at this tab tries again. */ }
   }
 
@@ -3462,8 +3709,9 @@
 
   function renderAll() {
     if (!state) return;
-    if (Array.isArray(state.fallbackOrder) && Date.now() > channelModeLockedUntil) {
-      channelMode = state.fallbackOrder[0] === 'cli' ? 'direct-cli' : 'app-cli';
+    if (Array.isArray(state.fallbackOrder) && Date.now() > sendWayLockedUntil) {
+      var background = state.fallbackOrder[0] === 'cli';
+      if (background !== (sendWay === 'cli')) sendWay = background ? 'cli' : 'new';
     }
     renderProjectGate();
     renderTopBar();
@@ -3472,8 +3720,8 @@
     renderContextSection();
     renderAiCards(false);
     syncModeChips();
-    syncChannelModeControls();
-    syncSubmitButton();
+    renderSendWay();
+    syncChatsWithProject();
     renderSwitchResult();
     renderRecentHistory();
 
@@ -3586,45 +3834,61 @@
     }
   }
 
-  function setChannelMode(nextMode) {
-    channelMode = nextMode === 'direct-cli' ? 'direct-cli' : 'app-cli';
-    channelModeLockedUntil = Date.now() + 3000;
-    syncChannelModeControls();
-    var orderToSave = channelMode === 'direct-cli' ? ['cli', 'app'] : ['app', 'cli'];
-    apiPost('/api/fallback-order', { order: orderToSave }).then(function () {
-      showToast(
-        channelMode === 'direct-cli'
-          ? 'Đã chuyển sang ưu tiên Chạy thẳng CLI'
-          : 'Đã chuyển sang ưu tiên App → CLI',
-        'ok'
-      );
-    }).catch(function (e) {
-      showToast('Không lưu được ưu tiên kênh: ' + (e.message || e), 'err');
+  function setSendWay(way) {
+    var remember = (way === 'cli') !== (sendWay === 'cli');
+    sendWay = way;
+    renderSendWay();
+    loadChats();
+    if (!remember) return;
+    // The app keeps in mind whether the user prefers the background.
+    sendWayLockedUntil = Date.now() + 3000;
+    apiPost('/api/fallback-order', { order: way === 'cli' ? ['cli', 'app'] : ['app', 'cli'] }).catch(function (e) {
+      showToast('Không lưu được lựa chọn này: ' + (e.message || e), 'err');
     });
   }
 
-  async function submitHandoff() {
+  function submitHandoff() {
     if (switchingTarget) return;
     var target = normalizeAiId(selectedTargetAi) || 'claude';
+    var chat = pickedChat();
+    var opensNew = sendWay === 'new' && Boolean(chatLists[target] && chatLists[target].newChat);
+    // All of it as it is on the screen now. A question may follow, and what the user confirms there is this,
+    // whatever changes in the meantime. For another project than the open one, the app then refuses it.
+    var request = {
+      targetAi: target,
+      projectDir: getActiveProject(),
+      mode: currentMode(),
+      instruction: el('instructionInput').value.trim(),
+      imagePaths: attachedImages.map(function (img) { return img.path; }),
+      order: sendWay === 'cli' ? ['cli'] : ['app', 'cli'],
+      // A chat's id, "new", or nothing when the user pastes the message.
+      chat: chat ? chat.id : opensNew ? 'new' : '',
+      chatTitle: chat ? chatTitle(chat) : ''
+    };
+    if (!chat || chat.here) return handOff(request);
+    openModal({
+      title: chat.folder ? 'Gửi vào chat của thư mục khác?' : 'Gửi vào chat không rõ thư mục?',
+      bodyHtml: '<p>Chat <strong>“' + escapeHtml(chatTitle(chat)) + '”</strong> ' +
+        (chat.folder ? 'đang làm việc ở:</p><div class="mono-box">' + escapeHtml(chat.folder) + '</div>' : 'không cho biết nó đang làm việc ở thư mục nào.</p>') +
+        '<p class="spacer-top-sm">AI ở đó sẽ nhận yêu cầu của dự án <strong>' + escapeHtml(baseName(request.projectDir)) + '</strong>.</p>',
+      confirmText: 'Vẫn gửi',
+      onConfirm: function () { handOff(request); }
+    });
+  }
+
+  async function handOff(request) {
+    if (switchingTarget) return;
+    var target = request.targetAi;
     switchingTarget = target;
     syncSubmitButton();
 
-    var instruction = el('instructionInput').value.trim();
-    var order = channelMode === 'direct-cli' ? ['cli'] : ['app', 'cli'];
-
     try {
-      var res = await apiPost('/api/handoff/switch', {
-        targetAi: target,
-        mode: selectedMode,
-        instruction: instruction,
-        imagePaths: attachedImages.map(function (img) { return img.path; }),
-        order: order
-      });
+      var res = await apiPost('/api/handoff/switch', request);
       lastSwitchResult = Object.assign({ targetAi: target }, res);
       lastPromptText = res.prompt || '';
       waitingCliRun = res.usedChannel === 'cli';
       renderSwitchResult();
-      showToast(res.message || ('Đã chuyển sang ' + aiDisplayName(target)), res.ok === false ? 'err' : 'ok');
+      showToast(res.message || ('Đã chuyển sang ' + aiDisplayName(target)), res.unsure ? 'warn' : res.ok === false ? 'err' : 'ok');
       await fetchState();
     } catch (e) {
       lastSwitchResult = { ok: false, targetAi: target, message: 'Lỗi chuyển AI: ' + (e.message || e), attempts: [] };
@@ -3737,7 +4001,8 @@
   }
 
   function openClearDialog() {
-    var name = baseName(getActiveProject());
+    var project = getActiveProject();
+    var name = baseName(project);
     openModal({
       title: 'Xóa lịch sử',
       bodyHtml:
@@ -3748,7 +4013,7 @@
       confirmClass: 'btn-danger',
       onConfirm: function () {
         var scope = document.querySelector('input[name="clearScope"]:checked').value;
-        apiPost('/api/data/clear', { scope: scope }).then(function () {
+        apiPost('/api/data/clear', { scope: scope, projectDir: project }).then(function () {
           lastAuditSig = '';
           openAuditRows.clear();
           showToast(scope === 'all' ? 'Đã xóa toàn bộ lịch sử và log' : 'Đã xóa lịch sử của ' + name, 'ok');
@@ -3762,6 +4027,7 @@
   function openAssignDialog() {
     fetch('/api/hub/unassigned').then(function (res) { return res.json(); }).then(function (data) {
       var records = data.records || [];
+      var project = getActiveProject();
       if (!records.length) return;
       function assign(shared) {
         var picked = [].slice.call(document.querySelectorAll('[data-unassigned]:checked')).map(function (box) {
@@ -3772,14 +4038,14 @@
           showToast('Hãy chọn ít nhất một bản ghi', 'warn');
           return false;
         }
-        apiPost('/api/hub/assign', { records: picked, shared: shared }).then(function (res) {
+        apiPost('/api/hub/assign', { records: picked, shared: shared, projectDir: project }).then(function (res) {
           showToast('Đã gán ' + res.assigned + ' bản ghi', 'ok');
         }).catch(function (e) { showToast('Không gán được: ' + (e.message || e), 'err'); }).then(fetchState);
         return true;
       }
       openModal({
         title: 'Bản ghi chưa gán dự án',
-        bodyHtml: '<p>Chọn các bản ghi thuộc dự án đang mở, <strong>' + escapeHtml(baseName(getActiveProject())) + '</strong>. Nội dung, trạng thái và thời gian giữ nguyên. Phần của dự án khác, hãy để lại rồi gán sau khi mở dự án đó.</p>' +
+        bodyHtml: '<p>Chọn các bản ghi thuộc dự án đang mở, <strong>' + escapeHtml(baseName(project)) + '</strong>. Nội dung, trạng thái và thời gian giữ nguyên. Phần của dự án khác, hãy để lại rồi gán sau khi mở dự án đó.</p>' +
           '<div class="path-list">' + records.map(function (r, i) {
             return '<label class="path-item"><input type="checkbox" data-unassigned="' + i + '" checked />' +
               '<div class="path-info"><div>' + escapeHtml(r.title) + '</div><div class="path-sub"><span>' + escapeHtml(formatTime(r.when)) + '</span><span>' + escapeHtml(r.detail) + '</span></div></div></label>';
@@ -3942,16 +4208,18 @@
     var mBtns = document.querySelectorAll('[data-mode]');
     for (var m = 0; m < mBtns.length; m++) {
       mBtns[m].addEventListener('click', function () {
+        // The box always shows what the AI is asked to do: the ready-made text, then the user's own.
         var mode = this.getAttribute('data-mode');
+        var box = el('instructionInput');
+        var before = presetIn(box.value);
+        var own = (before ? box.value.replace(MODE_PRESETS[before], '') : box.value).trim();
+        box.value = MODE_PRESETS[mode] + (own ? '\n' + own : '');
         selectedMode = mode;
         syncModeChips();
-        var box = el('instructionInput');
-        if (!box.value.trim() || box.value.trim() === MODE_PRESETS.review || box.value.trim() === MODE_PRESETS.continue || box.value.trim() === MODE_PRESETS.improve) {
-          box.value = MODE_PRESETS[mode] || '';
-        }
         box.focus();
       });
     }
+    el('instructionInput').addEventListener('input', syncModeChips);
 
     el('btnPickImages').addEventListener('click', function () {
       apiPost('/api/pick-images', {}).then(function (res) {
@@ -3964,12 +4232,25 @@
       });
     });
 
-    var chBtns = document.querySelectorAll('[data-channel-mode]');
-    for (var c = 0; c < chBtns.length; c++) {
-      chBtns[c].addEventListener('click', function () {
-        setChannelMode(this.getAttribute('data-channel-mode'));
-      });
+    var wayBtns = document.querySelectorAll('[data-way]');
+    for (var c = 0; c < wayBtns.length; c++) {
+      wayBtns[c].addEventListener('click', function () { setSendWay(this.getAttribute('data-way')); });
     }
+
+    el('chatSelect').addEventListener('change', function () {
+      chatChoice[selectedTargetAi] = this.value;
+      renderSendWay();
+    });
+    el('btnReloadChats').addEventListener('click', loadChats);
+    el('wayHint').addEventListener('click', function (ev) {
+      if (ev.target.closest('[data-courier-on]')) openCourierModal();
+    });
+    // Back from an AI app: it may have new chats, or be open only now.
+    window.addEventListener('focus', function () {
+      var list = chatLists[selectedTargetAi];
+      if (list && Date.now() - list.at > 5000) loadChats();
+      if (settingsDrawerOpen && activeSettingsTab === 'local-mcp') loadConnections();
+    });
 
     el('btnSwitchSubmit').addEventListener('click', submitHandoff);
     el('btnCopyLastPrompt').addEventListener('click', function () { copyText(lastPromptText, 'lời nhắn bàn giao'); });
@@ -4071,6 +4352,10 @@
       ev.preventDefault(); // The button sits in the line that opens the card.
       connectApp(button.getAttribute('data-connect'), button.parentNode.getAttribute('data-name'));
     });
+    el('btnCourier').addEventListener('click', function () {
+      if (courierState === 'asleep' || courierState === 'ready') setCourier(false);
+      else openCourierModal();
+    });
     el('btnCopyLocalUrl').addEventListener('click', function () {
       var port = (state && state.config && state.config.port) ? state.config.port : 8123;
       copyText('http://127.0.0.1:' + port + '/mcp', 'Local MCP URL');
@@ -4132,6 +4417,7 @@
       renderPipelineTab();
       apiPost('/api/pipeline/start', {
         workingDir: wd,
+        projectDir: getActiveProject(),
         goal: goal,
         steps: pipelineDraft.steps.slice(0, maxSteps),
         maxSteps: maxSteps,
@@ -4198,7 +4484,7 @@
   bindEvents();
   renderAiCards(true);
   syncModeChips();
-  syncChannelModeControls();
+  renderSendWay();
   syncSubmitButton();
   renderAttachedImages();
   document.addEventListener('visibilitychange', function () {

@@ -376,7 +376,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 1. Config tests
     // -----------------------------------------------------------------------
-    console.log('[1/8] Config (src/config.mjs)');
+    console.log('[1/9] Config (src/config.mjs)');
     const { assertUsableProject, joinPathList, loadConfig, splitPathList } = await importModule('src/config.mjs');
     const configFrom = (entries, ...args) => {
       writeEnvFile(tmpEnv, { MCP_API_KEY: 'abc-api-key', ...entries });
@@ -466,7 +466,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 2. Sandbox tests
     // -----------------------------------------------------------------------
-    console.log('\n[2/8] Sandbox (src/sandbox.mjs)');
+    console.log('\n[2/9] Sandbox (src/sandbox.mjs)');
     const { createSandbox } = await importModule('src/sandbox.mjs');
     const sandbox = createSandbox({
       allowedRoots: [tmpRoot],
@@ -636,7 +636,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 3. Audit tests
     // -----------------------------------------------------------------------
-    console.log('\n[3/8] Audit (src/audit.mjs)');
+    console.log('\n[3/9] Audit (src/audit.mjs)');
     const { createAuditLogger } = await importModule('src/audit.mjs');
 
     await runTest('logs events to audit.jsonl and readRecent returns them', () => {
@@ -702,7 +702,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 4. Hub Store tests
     // -----------------------------------------------------------------------
-    console.log('\n[4/8] Hub Store (src/hub-store.mjs)');
+    console.log('\n[4/9] Hub Store (src/hub-store.mjs)');
     const { createHubStore, parseHubJson, renderHandoffMarkdown } = await importModule('src/hub-store.mjs');
     const readHub = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'hub.json'), 'utf8'));
 
@@ -991,7 +991,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 5. Real HTTP MCP Server E2E tests
     // -----------------------------------------------------------------------
-    console.log('\n[5/8] HTTP MCP Server & Tools E2E');
+    console.log('\n[5/9] HTTP MCP Server & Tools E2E');
     const port1 = await getFreePort();
     writeEnvFile(tmpSecretEnv, {
       MCP_TRANSPORT: 'http',
@@ -1418,7 +1418,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 6. Shell disabled test
     // -----------------------------------------------------------------------
-    console.log('\n[6/8] Shell Disabled Mode');
+    console.log('\n[6/9] Shell Disabled Mode');
     const port2 = await getFreePort();
     writeEnvFile(tmpSecretEnvDisabled, {
       MCP_TRANSPORT: 'http',
@@ -1453,7 +1453,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 7. Dashboard security & content
     // -----------------------------------------------------------------------
-    console.log('\n[7/8] Dashboard Security & Content');
+    console.log('\n[7/9] Dashboard Security & Content');
 
     await runTest('GET /dashboard returns the page without any data in it', async () => {
       const res = await httpRequest({ port: port1, reqPath: '/dashboard' });
@@ -1503,7 +1503,7 @@ async function main() {
     // -----------------------------------------------------------------------
     // 8. Launcher checks
     // -----------------------------------------------------------------------
-    console.log('\n[8/8] Launcher Checks');
+    console.log('\n[8/9] Launcher Checks');
 
     await runTest('node src/launcher.mjs --help exits 0', () => {
       const res = spawnSync(process.execPath, [path.join(ROOT_DIR, 'src', 'launcher.mjs'), '--help'], {
@@ -1572,6 +1572,157 @@ async function main() {
           `PowerShell parse errors in ${script}:\n${res.stdout}\n${res.stderr}`
         );
       }
+    });
+
+    // -----------------------------------------------------------------------
+    // 9. Chats in Antigravity
+    // -----------------------------------------------------------------------
+    console.log('\n[9/9] Chats in Antigravity (src/antigravity.mjs)');
+    const { findAgentApi, folderOf, listChats, readAnswer } = await importModule('src/antigravity.mjs');
+    const chatId = (n) => `11111111-2222-4333-8444-00000000000${n}`;
+
+    await runTest('chats are listed by their titles when Antigravity has no index', async () => {
+      const home = path.join(tmpBase, 'agy-home');
+      assert.deepEqual(await listChats(home), []);
+      const dir = path.join(home, '.gemini', 'antigravity');
+      const put = (name, text, minutes) => {
+        fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+        fs.writeFileSync(path.join(dir, name), text);
+        const at = new Date(Date.UTC(2026, 11, 24, 9, minutes));
+        fs.utimesSync(path.join(dir, name), at, at);
+      };
+      put(`annotations/${chatId(1)}.pbtxt`, 'title: "Sửa \\"lỗi\\""\n', 50);
+      put(`conversations/${chatId(1)}.db`, '', 10);
+      put(`annotations/${chatId(2)}.pbtxt`, 'last_user_view_time: { seconds: 1 }\n', 20);
+      put('annotations/--help.pbtxt', 'title: "not a chat"\n', 30);
+      assert.deepEqual(await listChats(home), [
+        { id: chatId(2), title: '', folders: [], updatedAt: '2026-12-24T09:20:00.000Z' },
+        { id: chatId(1), title: 'Sửa "lỗi"', folders: [], updatedAt: '2026-12-24T09:10:00.000Z' },
+      ]);
+      // An index that cannot be read is no reason to show nothing.
+      put('conversation_summaries.db', 'not a database', 40);
+      assert.equal((await listChats(home)).length, 2);
+    });
+
+    await runTest('a folder is read in every way Antigravity writes it', () => {
+      const cases = {
+        'file:///c%3A/Work/D%E1%BB%B1%20%C3%A1n': 'C:\\Work\\Dự án',
+        'file://C:/Work/web': 'C:\\Work\\web',
+        'file:///d:/': 'D:\\',
+        'vscode-remote://ssh/x': '',
+        'file:///%': '',
+        '': '',
+        ...(IS_WIN ? { 'file://server/share/a': '\\\\server\\share\\a' } : { 'file:///home/me/a%20b': '/home/me/a b' }),
+      };
+      for (const [uri, folder] of Object.entries(cases)) assert.equal(folderOf(uri), folder, uri);
+      assert.equal(folderOf(null), '');
+    });
+
+    await runTest('agentapi is called itself, never through its batch file', () => {
+      const home = path.join(tmpBase, 'agentapi-home');
+      const bin = path.join(home, '.gemini', 'antigravity', 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      const program = path.join(home, IS_WIN ? 'language_server.exe' : 'language_server');
+      assert.equal(findAgentApi({}, home), null);
+      const launcher = path.join(bin, IS_WIN ? 'agentapi.bat' : 'agentapi');
+      fs.writeFileSync(launcher, IS_WIN ? `@echo off\r\n"${program}" agentapi %*\r\n` : `#!/bin/sh\nexec "${program}" agentapi "$@"\n`);
+      assert.equal(findAgentApi({}, home), null, 'the program it names is not there');
+      fs.writeFileSync(program, '');
+      assert.deepEqual(findAgentApi({}, home), [program, 'agentapi']);
+      assert.deepEqual(findAgentApi({ ANTIGRAVITY_AGENTAPI_EXE: launcher.replace(/(\.bat)?$/, '.bat') }, home), [program, 'agentapi']);
+      assert.deepEqual(findAgentApi({ ANTIGRAVITY_AGENTAPI_EXE: process.execPath }, home), [process.execPath]);
+    });
+
+    await runTest('only a clear answer of agentapi tells whether a message arrived', () => {
+      const read = (code, stdout, stderr = '') => readAnswer(code, { stdout, stderr });
+      const sent = '{"response":{"sendMessage":{"recipientId":"x","content":"{y}"}}}';
+      for (const stdout of [sent, `${sent}\n`, `{"level":"info"}\n${sent}\n`]) {
+        assert.deepEqual(read(0, stdout, 'a warning'), { ok: true }, stdout);
+      }
+      for (const [code, stdout, stderr, reason] of [
+        [0, '{"error":"conversation x not found"}', '', 'conversation x not found'],
+        [0, `{"level":"info"}\n{"error":{"message":"busy"}}`, '', 'busy'],
+        [0, 'Error: unknown command', '', 'Error: unknown command'],
+        [2, '', 'flag provided but not defined: -as-user\nUsage', 'flag provided but not defined: -as-user'],
+        [3, '', '', 'agentapi kết thúc với mã 3.'],
+      ]) {
+        assert.deepEqual(read(code, stdout, stderr), { ok: false, reason });
+      }
+      for (const [code, stdout, stderr] of [[0, '', ''], [0, '', 'connection reset'], [0, 'Usage: agentapi <command>', ''], [1, sent, '']]) {
+        const answer = read(code, stdout, stderr);
+        assert.deepEqual([answer.ok, answer.unsure, Boolean(answer.reason)], [false, true, true], stdout + stderr);
+      }
+    });
+
+    await runTest('the courier delivers once and on time, makes way for a newer one, and ends with Antigravity', async () => {
+      const post = path.join(tmpBase, 'courier-post');
+      const cwd = path.join(tmpBase, 'courier-cwd');
+      fs.mkdirSync(cwd);
+      // Node.js plays agentapi: "node send-message …" runs the script of this name.
+      fs.writeFileSync(
+        path.join(cwd, 'send-message'),
+        `require('fs').appendFileSync('sent.jsonl', JSON.stringify(process.argv.slice(2)) + '\\n'); console.log('{"response":{}}');`,
+      );
+      const command = [path.join(ROOT_DIR, 'src', 'antigravity.mjs'), 'courier', post];
+      const options = { cwd, env: cleanParentEnv({ ANTIGRAVITY_AGENTAPI_EXE: process.execPath }), stdio: 'ignore' };
+      const sign = path.join(post, 'courier.json');
+      const until = async (what, check) => {
+        for (let i = 0; i < 300; i += 1) {
+          const found = check();
+          if (found) return found;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error(`Timed out waiting for ${what}`);
+      };
+      const readJson = (file) => {
+        try {
+          return JSON.parse(fs.readFileSync(file, 'utf8'));
+        } catch {
+          return null;
+        }
+      };
+      const start = async () => {
+        const child = spawn(process.execPath, command, options);
+        runningChildren.push(child);
+        await until('the courier to sign on', () => readJson(sign)?.pid === child.pid && readJson(sign).ready);
+        return child;
+      };
+      const put = (name, letter) => {
+        fs.writeFileSync(path.join(post, `${name}.tmp`), JSON.stringify({ to: chatId(1), text: 'Dòng 1\n"hai" %PATH%', at: Date.now(), ...letter }));
+        fs.renameSync(path.join(post, `${name}.tmp`), path.join(post, 'inbox', `${name}.json`));
+      };
+      const hand = (name, letter) => {
+        put(name, letter);
+        return until(`an answer to ${name}`, () => readJson(path.join(post, 'done', `${name}.json`)));
+      };
+
+      const first = await start();
+      // An answer that cannot be written must not end the courier.
+      fs.mkdirSync(path.join(post, 'done', 'stuck.json', 'x'), { recursive: true });
+      put('stuck', { to: '--help' });
+      await until('the stuck message to be taken', () => fs.existsSync(path.join(post, 'taken', 'stuck.json')));
+      assert.deepEqual(await hand('good'), { ok: true });
+      assert.match((await hand('late', { at: Date.now() - 120_000 })).reason, /quá hạn/);
+      assert.match((await hand('wrong', { to: '--help' })).reason, /không hợp lệ/);
+      const second = await start();
+      await until('the first courier to leave', () => first.exitCode !== null);
+      assert.deepEqual([first.exitCode, readJson(sign).pid], [0, second.pid]);
+      assert.deepEqual(await hand('again', { text: 'x' }), { ok: true });
+      const sent = fs.readFileSync(path.join(cwd, 'sent.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert.deepEqual(sent, [['--as-user', chatId(1), 'Dòng 1\n"hai" %PATH%'], ['--as-user', chatId(1), 'x']]);
+
+      // The app writes this when the user turns it off.
+      fs.writeFileSync(sign, '{"pid":0,"ready":false}');
+      await until('the courier to leave', () => second.exitCode !== null);
+      assert.deepEqual([second.exitCode, readJson(sign).pid], [0, 0]);
+
+      // Antigravity ends without a word: here, a program that starts the courier and ends once it is there.
+      const starter = `
+        const child = require('child_process').spawn(process.execPath, ${JSON.stringify(command)}, { detached: true, stdio: 'ignore', windowsHide: true });
+        const there = () => { try { return JSON.parse(require('fs').readFileSync(${JSON.stringify(sign)}, 'utf8')).pid === child.pid; } catch { return false; } };
+        setInterval(() => there() && process.exit(0), 50);`;
+      assert.equal(spawnSync(process.execPath, ['-e', starter], { ...options, timeout: 30000 }).status, 0);
+      await until('the courier to notice', () => !fs.existsSync(sign));
     });
   } finally {
     for (const child of runningChildren) {

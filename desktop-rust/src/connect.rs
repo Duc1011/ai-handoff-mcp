@@ -310,7 +310,8 @@ impl App {
             Item::Table(table)
         });
         let servers = servers.as_table_like_mut()?;
-        if servers.get(NAME).and_then(Item::as_table_like).is_none() {
+        let is_new = servers.get(NAME).and_then(Item::as_table_like).is_none();
+        if is_new {
             servers.insert(NAME, Item::Table(Table::new()));
         }
         let entry = servers.get_mut(NAME)?.as_table_like_mut()?;
@@ -325,8 +326,22 @@ impl App {
         for (key, value) in &self.entry {
             entry.insert(key, Item::Value(to_toml(value)?));
         }
-        Some(document.to_string())
+        let changed = document.to_string();
+        let closing = document.trailing().as_str().unwrap_or_default();
+        Some(if is_new { after_closing_comments(&changed, closing).unwrap_or(changed) } else { changed })
     }
+}
+
+/// A new table at the end of the file goes behind the comments that closed it. Ui_Nexus_Agent ends its own
+/// part with such a line, and later removes everything above that line which it takes for its own.
+fn after_closing_comments(text: &str, closing: &str) -> Option<String> {
+    if closing.trim().is_empty() {
+        return None;
+    }
+    let tables = text.strip_suffix(closing)?;
+    let ours = tables.rfind("\n[")? + 1;
+    let (before, ours) = tables.split_at(ours);
+    ours.contains(NAME).then(|| format!("{}\n{}\n\n{}", before.trim_end(), closing.trim_end(), ours))
 }
 
 /// How every AI app on this computer stands to this app's server.
@@ -549,6 +564,13 @@ mod tests {
 
         let inline = connected("codex", "mcp_servers = { other = { command = \"x\" } }\n").unwrap();
         assert!(inline.contains("other = { command = \"x\" }") && inline.contains("ai-handoff = {"), "{inline}");
+        // The end mark of another program's part of the file stays the end of that part.
+        let nexus = "model = \"x\"\n\n# BEGIN UI_NEXUS_AGENT\n[mcp_servers.ui_nexus_agent]\ncommand = 'node'\n# END UI_NEXUS_AGENT\n";
+        let both = connected("codex", nexus).unwrap();
+        assert!(both.starts_with(nexus) && both[nexus.len()..].starts_with("\n[mcp_servers.ai-handoff]\n"), "{both}");
+        let followed = connected("codex", "[mcp_servers.other]\ncommand = \"x\"\n\n[tui]\nnotifications = true\n# the end\n").unwrap();
+        assert!(followed.ends_with("[tui]\nnotifications = true\n# the end\n"), "{followed}");
+
         let quoted = connected("codex", "[mcp_servers.\"ai-handoff\"]\nurl = \"http://old\"\nenabled = false\n").unwrap();
         assert_eq!(quoted.matches("ai-handoff").count(), 1, "{quoted}");
         assert!(!quoted.contains("enabled"));

@@ -17,7 +17,7 @@ fn is_transient(err: &io::Error) -> bool {
     cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-fn retry_transient<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub fn retry_transient<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut pause = 5;
     loop {
@@ -148,7 +148,8 @@ pub fn read_text(path: &Path) -> io::Result<Option<String>> {
 pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     let describe = |e: io::Error| format!("Không thể ghi {}: {}", path.display(), e);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(describe)?;
+        // A folder that was just removed is refused as long as another program still has it open.
+        retry_transient(|| fs::create_dir_all(parent)).map_err(describe)?;
     }
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);

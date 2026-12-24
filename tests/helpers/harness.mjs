@@ -10,11 +10,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const IS_WIN = process.platform === 'win32';
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FAKE_CLI = path.join(REPO_ROOT, 'tests', 'helpers', 'fake-cli.mjs');
+const FAKE_AGENTAPI = path.join(REPO_ROOT, 'tests', 'helpers', 'fake-agentapi.cjs');
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -102,6 +103,25 @@ function linkOrCopy(src, dest) {
   }
 }
 
+function readLines(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+/** The table that the Antigravity app 2.23 keeps, in the part that matters here. */
+function writeChatIndex(db, chats) {
+  db.exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, preview text, step_count integer,
+    last_modified_time datetime, workspace_uris text, status text, project_id text, parent_conversation_id text, nesting_depth integer,
+    killed numeric)`);
+  const add = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, '', ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', ?, ?, ?, 0)`);
+  for (const { id, title, at, folder, steps = 5, parent = '' } of chats) {
+    // Antigravity writes a drive as "file:///c%3A/...".
+    const uris = folder ? [`file://${pathToFileURL(folder).pathname.replace(/^\/([A-Z]):/, (_, d) => `/${d.toLowerCase()}%3A`)}`] : [];
+    add.run(id, title, steps, `${at.replace('T', ' ').replace('Z', '')}.002530482+00:00`, JSON.stringify(uris), 'p', parent, parent ? 1 : 0);
+  }
+  db.close();
+}
+
 /** Find the desktop executable: inside an unpacked release folder, or the newest local build. */
 export function findDesktopExe(packageDir) {
   if (packageDir) {
@@ -166,6 +186,16 @@ export class Workspace {
         path.join(this.cliBin, `${name}.cmd`),
         `@echo off\r\nchcp 65001 >nul\r\n"${process.execPath}" "${FAKE_CLI}" ${name} %*\r\n`,
       );
+      if (name === 'codex') {
+        // What npm puts beside its launcher, and what the app calls to pass on a message of several lines.
+        const module = path.join(this.cliBin, 'node_modules', '@openai', 'codex');
+        fs.mkdirSync(path.join(module, 'bin'), { recursive: true });
+        fs.writeFileSync(path.join(module, 'package.json'), '{ "type": "module" }');
+        fs.writeFileSync(
+          path.join(module, 'bin', 'codex.js'),
+          `process.argv.splice(2, 0, 'codex');\nawait import(${JSON.stringify(pathToFileURL(FAKE_CLI).href)});\n`,
+        );
+      }
     } else {
       const file = path.join(this.cliBin, name);
       fs.writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_CLI}" ${name} "$@"\n`);
@@ -179,6 +209,63 @@ export class Workspace {
 
   setCliMode(mode) {
     fs.writeFileSync(path.join(this.cliDir, 'mode.txt'), mode);
+  }
+
+  /** The chats that the stand-in Codex knows. */
+  setCodexChats(chats) {
+    fs.writeFileSync(path.join(this.cliDir, 'chats.json'), JSON.stringify(chats));
+  }
+
+  /**
+   * Antigravity in the private home folder, as much of it as the app sees: its index of chats, and the
+   * helper programs of its plugins, which run while it is open.
+   */
+  async antigravity(chats) {
+    const settings = path.join(this.home, '.gemini');
+    const own = path.join(settings, 'antigravity');
+    for (const dir of [path.join(settings, 'config'), path.join(own, 'annotations'), path.join(own, 'conversations')]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    for (const { id, title } of chats) {
+      fs.writeFileSync(path.join(own, 'annotations', `${id}.pbtxt`), `title: ${JSON.stringify(title)}\n`);
+      fs.writeFileSync(path.join(own, 'conversations', `${id}.db`), '');
+    }
+    const sqlite = await import('node:sqlite').catch(() => null);
+    if (sqlite) writeChatIndex(new sqlite.DatabaseSync(path.join(own, 'conversation_summaries.db')), chats);
+
+    const dir = path.join(this.base, 'fake-antigravity');
+    fs.mkdirSync(dir);
+    const agentApi = path.join(dir, IS_WIN ? 'language_server.exe' : 'language_server');
+    if (IS_WIN) {
+      // Node.js under this name: called with "agentapi", it runs the script of that name in its folder.
+      linkOrCopy(path.join(this.nodeBin, 'node.exe'), agentApi);
+      fs.copyFileSync(FAKE_AGENTAPI, path.join(dir, 'agentapi'));
+    } else {
+      fs.writeFileSync(agentApi, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_AGENTAPI}" "$@"\n`, { mode: 0o755 });
+    }
+    const know = (more = {}) => fs.writeFileSync(path.join(dir, 'chats.json'), JSON.stringify({ chats: chats.map((c) => c.id), ...more }));
+    know();
+    return {
+      know,
+      plugins: path.join(settings, 'config', 'plugins'),
+      hasIndex: Boolean(sqlite),
+      sent: () => readLines(path.join(dir, 'sent.jsonl')),
+      /** Start the sidecar of a plugin as its own sidecar.json says. */
+      open: (plugin, sidecar) => {
+        const file = path.join(settings, 'config', 'plugins', plugin, 'sidecars', sidecar, 'sidecar.json');
+        const { command, args } = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const child = spawn(command, args, {
+          cwd: dir,
+          env: this.childEnv({ ANTIGRAVITY_AGENTAPI_EXE: agentApi, FAKE_AGENTAPI_DIR: dir }),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        child.log = '';
+        for (const pipe of [child.stdout, child.stderr]) pipe.setEncoding('utf8').on('data', (text) => { child.log += text; });
+        this.children.push(child);
+        return child;
+      },
+    };
   }
 
   cliCalls() {

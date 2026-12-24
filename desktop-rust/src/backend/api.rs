@@ -6,11 +6,11 @@ use crate::access;
 use crate::autostart;
 use crate::connect::{self, Folders};
 use crate::env_config::{
-    canonical_clean_dir, generate_key, has_forwarding_header, strip_quotes, unique_paths, validate_app_token,
+    canonical_clean_dir, generate_key, has_forwarding_header, strip_quotes, unique_paths, validate_app_token, EnvConfig,
 };
 use crate::hub::CreateTaskInput;
 use crate::pipeline::StartPipelineRequest;
-use crate::project::is_same_or_inside;
+use crate::project::{folder_name, is_same_or_inside, same_project};
 use crate::router;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -224,6 +224,8 @@ impl Backend {
                 Ok(json!({ "ok": true, "projectContext": project_context, "latestCheckpoint": latest_checkpoint }))
             }
             "/api/handoff/switch" => self.hand_off(body),
+            "/api/chats" => self.chats(body),
+            "/api/courier" => self.set_courier(body),
             "/api/hub/brief" => {
                 let (_, project) = self.open_project()?;
                 let field = |key: &str| body.get(key).and_then(Value::as_str);
@@ -266,14 +268,14 @@ impl Backend {
                 self.log("Đã khôi phục lịch sử từ bản tốt gần nhất (hub.json.bak).");
                 Ok(json!({ "ok": true }))
             }
-            "/api/data/clear" => self.clear_data(text(body, "scope")),
+            "/api/data/clear" => self.clear_data(body),
 
             "/api/channels/refresh" => {
                 let channels = self.scan_channels();
                 Ok(json!({ "ok": true, "channels": channels }))
             }
             "/api/pipeline/start" => {
-                let (cfg, project_dir) = self.open_project()?;
+                let (cfg, project_dir) = self.shown_project(body)?;
                 let request: StartPipelineRequest = serde_json::from_value(body.clone())
                     .map_err(|e| (400, format!("Dữ liệu pipeline không hợp lệ: {}", e)))?;
                 let request = StartPipelineRequest { project_dir, ..request };
@@ -451,7 +453,8 @@ impl Backend {
     }
 
     fn connections(&self) -> ApiResult {
-        Ok(json!({ "connections": connect::connections(&Folders::of_user(), &self.mcp_server()?) }))
+        let connections = connect::connections(&Folders::of_user(), &self.mcp_server()?);
+        Ok(json!({ "connections": connections, "courier": self.courier().state() }))
     }
 
     /// Add this app's server to the settings of one AI app.
@@ -498,6 +501,17 @@ impl Backend {
             .collect())
     }
 
+    /// The open project, for something that the user confirmed in the window. The window may have asked while
+    /// another project was open (`projectDir`), and then it must not happen to this one.
+    pub(super) fn shown_project(&self, body: &Value) -> Result<(EnvConfig, String), ApiError> {
+        let (cfg, project) = self.open_project()?;
+        let shown = text(body, "projectDir");
+        if shown.is_empty() || same_project(shown, &project) {
+            return Ok((cfg, project));
+        }
+        Err((409, format!("Dự án đang mở đã đổi sang {}, nên app chưa làm gì. Hãy xem lại rồi thử lần nữa.", folder_name(&project))))
+    }
+
     fn assign_records(&self, body: &Value) -> ApiResult {
         let records: Vec<(String, String)> = body
             .get("records")
@@ -511,25 +525,26 @@ impl Backend {
         }
         let project = match flag(body, "shared") {
             Some(true) => None,
-            _ => Some(self.open_project()?.1),
+            _ => Some(self.shown_project(body)?.1),
         };
         let assigned = self.hub.assign(&records, project.as_deref()).map_err(internal)?;
         Ok(json!({ "ok": true, "assigned": assigned }))
     }
 
-    fn clear_data(&self, scope: &str) -> ApiResult {
+    fn clear_data(&self, body: &Value) -> ApiResult {
+        let project = match text(body, "scope") {
+            "project" => Some(self.shown_project(body)?.1),
+            "" | "all" => None,
+            other => return Err((400, format!("scope không hợp lệ: {}", other))),
+        };
         // Clearing while a CLI runs would leave its task without a place to report to.
         self.pipeline.clear()?;
-        match scope {
-            "project" => {
-                let (_, project) = self.open_project()?;
-                self.hub.clear_project(&project).map_err(internal)?;
-            }
-            "" | "all" => {
+        match project {
+            Some(project) => self.hub.clear_project(&project).map_err(internal)?,
+            None => {
                 self.hub.clear_all().map_err(internal)?;
                 self.lock().server_logs.lines.clear();
             }
-            other => return Err((400, format!("scope không hợp lệ: {}", other))),
         }
         self.emit_state_changed();
         Ok(json!({ "ok": true }))

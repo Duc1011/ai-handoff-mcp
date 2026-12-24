@@ -164,23 +164,41 @@ Google đã ngừng Gemini CLI cho tài khoản cá nhân từ 18/6/2026. Nếu 
   > **“Lưu checkpoint lại”**
   AI sẽ gọi tool MCP `save_checkpoint` để lưu tóm tắt, các quyết định, vấn đề đang mở và bước tiếp theo (hiển thị ngay trong app và trong file `data/HANDOFF.md`).
 
-### Phần 2 — Chọn AI tiếp theo & Giao yêu cầu cụ thể
-1. Chọn tự do 1 trong 3 thẻ AI: **`Claude`**, **`ChatGPT / Codex`**, hoặc **`Gemini / Antigravity`** (hiển thị trạng thái `App` và `CLI`). Thẻ cuối mở **Antigravity**; nếu máy chưa cài thì mở Antigravity IDE, rồi tới app Gemini. CLI của thẻ này là `agy`, hoặc `gemini` nếu máy chưa có `agy`.
-2. Nhập yêu cầu cụ thể vào ô **“Bạn muốn AI này làm gì?”** hoặc bấm gợi ý nhanh:
-   - **`🔍 Review dự án`**
-   - **`▶ Làm tiếp phần còn lại`**
-   - **`✨ Tối ưu lại`**
-3. Tùy chọn: **`🖼 Đính kèm ảnh`**. Ảnh cần nằm trong dự án hoặc thư mục đã cấp thêm quyền. App báo ngay ảnh nào AI không đọc được và không tự mở quyền cho thư mục chứa ảnh.
-4. Chọn kênh:
-   - **`App → CLI`**: ưu tiên mở app Desktop + chép sẵn lời nhắn gọi Checkpoint (`Ctrl+V + Enter`); nếu chưa cài hoặc lỗi sẽ tự nhảy sang CLI.
-   - **`Chạy thẳng CLI`**: chạy ngầm trực tiếp CLI trong app kèm live output & nút **Dừng**, tối đa 30 phút.
-5. Bấm **`Chuyển sang <AI đã chọn> →`**.
+### Phần 2 — Chuyển việc cho AI khác
+
+Dùng hằng ngày chỉ có 3 bước: **chọn AI → ghi việc cần làm → bấm nút**.
+
+1. **Chọn AI:** `Claude`, `ChatGPT / Codex` hoặc `Gemini / Antigravity`. Nhãn `App` và `CLI` cho biết máy bạn đang có gì.
+2. **Bạn muốn AI này làm gì?** Gõ việc cụ thể, hoặc bấm gợi ý **`🔍 Review dự án`**, **`▶ Làm tiếp phần còn lại`**, **`✨ Tối ưu lại`**. Để trống thì AI review dự án.
+3. **Gửi vào đâu?** Cứ để **Chat mới** là được. Hai lựa chọn còn lại dành cho lúc cần:
+
+| Lựa chọn | Khi nào dùng | Bấm nút xong thì sao |
+| --- | --- | --- |
+| **Chat mới** | Đổi sang AI khác để làm tiếp | App mở chat mới có sẵn lời nhắn, bạn bấm `Enter`. Riêng Antigravity: bạn mở chat mới, bấm `Ctrl+V` rồi `Enter` |
+| **Chat có sẵn** | Muốn AI làm tiếp trong đoạn chat cũ, vì nó còn nhớ những gì đã nói | Codex và Antigravity: lời nhắn tự vào chat bạn chọn, AI làm ngay. Claude: bạn vào chat đó, bấm `Ctrl+V` rồi `Enter` |
+| **Chạy ngầm (CLI)** | Không muốn mở app của AI | CLI chạy ngay trong app này, kết quả hiện bên dưới, có nút **Dừng**, tối đa 30 phút |
+
+Dòng chữ cạnh nút luôn cho biết bấm xong thì app làm gì và bạn còn phải làm gì.
+
+#### Nếu bạn dùng “Chat có sẵn”
+
+- Lần đầu, app chọn sẵn chat mới nhất của dự án đang mở. Sau đó app không tự đổi lựa chọn của bạn. Danh sách có cả chat của dự án khác, và app hỏi lại trước khi gửi vào đó.
+- **Antigravity** cần bật một lần: chọn thẻ **Gemini / Antigravity**, bấm **`Chat có sẵn`**, bấm **`Bật tự gửi, khỏi dán…`**, rồi mở lại Antigravity. App cài plugin **AI Handoff MCP** vào Antigravity; plugin này chỉ đưa lời nhắn mà bạn bấm gửi. Plugin chạy trong app Antigravity, không chạy trong Antigravity IDE hay `agy`. Tắt ở **`⚙ Cài đặt` → `Local MCP`**, hoặc trong mục Plugins của Antigravity.
+- **Codex** cần bản 0.149 trở lên. Lời nhắn vào sau vài giây nếu chat đang mở và rảnh; nếu đang làm dở thì vào khi xong lượt đó. App tự mở chat giúp bạn.
+- Nếu không gửi được, app báo lý do, rồi mở app của AI và chép sẵn lời nhắn để bạn dán. Nếu không rõ lời nhắn đã tới hay chưa, app nói vậy để bạn xem chat trước khi gửi lại.
+
+#### Cần biết thêm
+
+- Lời nhắn luôn nằm trong clipboard khi app mở app của AI, nên ô chat trống thì bấm `Ctrl+V`.
+- Máy chưa có app của AI đó thì **Chat mới** tự chuyển sang chạy CLI.
+- Thẻ **Gemini / Antigravity** mở Antigravity; nếu máy chưa cài thì mở Antigravity IDE, rồi tới app Gemini. CLI của thẻ này là `agy`, hoặc `gemini` nếu máy chưa có `agy`.
+- **`🖼 Đính kèm ảnh`**: ảnh cần nằm trong dự án hoặc thư mục đã cấp thêm quyền. App báo ngay ảnh nào AI không đọc được và không tự mở quyền cho thư mục chứa ảnh.
 
 Mỗi lần chuyển tạo **một task**. Trạng thái hiện ở **Bàn giao gần đây**:
 
 | Trạng thái | Ý nghĩa |
 | --- | --- |
-| Chờ nhận | Đã mở app của AI, AI chưa nhận hoặc chưa báo xong qua MCP |
+| Chờ nhận | Đã mở app của AI hoặc đã gửi vào chat, AI chưa nhận hoặc chưa báo xong qua MCP |
 | Đang làm | CLI đang chạy, hoặc AI đã nhận task |
 | Xong | CLI kết thúc tốt, hoặc AI gọi `complete_task` |
 | Lỗi | CLI lỗi, quá thời gian, hoặc không mở được App lẫn CLI (rê chuột để xem lý do) |
@@ -266,6 +284,15 @@ Bạn cũng có thể mở `http://127.0.0.1:8123/dashboard` rồi nhập Bearer
 | **AI báo `TASK_UNASSIGNED`** | Task có từ v1.0.0 và chưa rõ thuộc dự án nào. Bấm **Xem và gán** trong app. |
 | **AI báo “Shell commands are disabled”** | Quyền Shell đang tắt. Xem lưu ý ở mục 5 trước khi bật. |
 | **Claude Desktop không thấy công cụ của `ai-handoff`** | Mẫu cấu hình bằng URL của v1.0.0 bị Claude Desktop bỏ qua. Dán lại đoạn ở mục 2, thoát hẳn Claude Desktop rồi mở lại. |
+| **App cứ hiện “Chờ Antigravity”** | Mở lại Antigravity một lần sau khi bật. Trong Antigravity, mở mục Plugins và kiểm tra **AI Handoff MCP** đang bật. |
+| **Codex không nhận lời nhắn đã gửi** | Mở đúng chat đó trong Codex và đợi khoảng 10 giây. Lời nhắn nằm trong hàng đợi của chat cho tới khi chat được mở. |
+| **Không thấy chat cần chọn** | Bấm `🔄` cạnh danh sách chat. Chat đã lưu trữ và chat chưa có tin nào không hiện. |
 | **App hoặc CLI vừa cài chưa hiện** | Bấm **`🔄 Quét lại App & CLI`** trong `⚙ Cài đặt`. |
 
-Nâng cấp từ v1.0.0: xem [README](./README.md#nâng-cấp-từ-v100).
+### Gỡ app
+
+1. Trong **`⚙ Cài đặt`**, tắt **Khởi động cùng Windows**. Ở tab **`Local MCP`**, tắt **Gửi thẳng vào chat Antigravity** để app gỡ plugin của nó.
+2. Thoát hẳn app (biểu tượng ở khay hệ thống → **Thoát hẳn**), rồi xóa thư mục app. Thư mục `data` trong đó chứa toàn bộ lịch sử bàn giao.
+3. Trong cấu hình của từng ứng dụng AI đã kết nối (mục 2), xóa mục `ai-handoff`.
+
+Nâng cấp từ v1.0.0: xem [README](./README.md#nâng-cấp-từ-v100). Phần gửi thẳng vào chat dựa trên [Ui_Nexus_Agent](https://github.com/khangvicky/Ui_Nexus_Agent) của vuKhang (khangvicky), xem [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).

@@ -45,7 +45,7 @@ pub struct ChangedFileEntry {
     pub modified_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectContextSnapshot {
     pub project_dir: String,
@@ -388,11 +388,16 @@ pub fn mode_label_vi(mode: &str) -> &'static str {
         "review" => "Review dự án",
         "continue" => "Làm tiếp công việc",
         "improve" => "Tối ưu & cải thiện",
+        "custom" => "Yêu cầu riêng",
         _ => "Review dự án",
     }
 }
 
-fn mode_instruction_vi(mode: &str) -> &'static str {
+/// The last word of a message. After the user's own request it must not ask for something else.
+fn mode_instruction_vi(mode: &str, request: &str) -> &'static str {
+    if !request.is_empty() {
+        return "Hãy làm đúng yêu cầu cụ thể ở trên.";
+    }
     match mode.trim().to_ascii_lowercase().as_str() {
         "review" => "Hãy review chi tiết dự án và góp ý các thay đổi.",
         "continue" => "Hãy tiếp tục làm phần việc còn dở dựa trên ngữ cảnh hiện tại.",
@@ -439,9 +444,9 @@ pub fn build_switch_prompt(
 ) -> String {
     let ai_name = ai_display_name(target_ai);
     let mode_label = mode_label_vi(mode);
-    let mode_instruction = mode_instruction_vi(mode);
     let project_dir = snapshot.project_dir.trim();
     let note = user_note.trim();
+    let mode_instruction = mode_instruction_vi(mode, note);
     let images = clean_list(image_paths);
 
     // "cli" is the same message for a program that must not be asked to call Local MCP.
@@ -636,7 +641,7 @@ pub fn build_switch_prompt(
     }
 
     if !note.is_empty() {
-        sections.push(format!("## Ghi chú thêm\n{}", note));
+        sections.push(format!("## Yêu cầu cụ thể\n{}", note));
     }
 
     sections.push(mode_instruction.to_string());
@@ -823,6 +828,7 @@ mod tests {
         assert!(prompt.contains("read_image"));
         assert!(prompt.contains("C:\\demo\\shot.png"));
         assert!(prompt.contains("Ưu tiên sửa bug lưu file"));
+        assert!(prompt.contains("làm đúng yêu cầu cụ thể") && !prompt.contains("Hãy tiếp tục làm phần việc còn dở"));
         assert!(!prompt.contains("DIFF_STAT_SENTINEL"));
         assert!(!prompt.contains("DIFF_EXCERPT_SENTINEL"));
         assert!(prompt.chars().count() < 1000);
@@ -830,7 +836,7 @@ mod tests {
 
         let (summary, note) = (Some("Đang làm chức năng đăng nhập"), "Ưu tiên sửa bug lưu file");
         let cli = build_switch_prompt("gemini", "continue", "cli", &snapshot, summary, None, &[], &[], None, note, &images, Some(7));
-        for part in ["Đang làm chức năng đăng nhập", "- [M] src/main.rs", "C:\\demo\\shot.png", "Ưu tiên sửa bug lưu file", "Hãy tiếp tục làm"] {
+        for part in ["Đang làm chức năng đăng nhập", "- [M] src/main.rs", "C:\\demo\\shot.png", "Ưu tiên sửa bug lưu file", "Hãy làm đúng yêu cầu cụ thể"] {
             assert!(cli.contains(part), "{part}");
         }
         for tool in ["MCP", "get_handoff_context", "read_image", "complete_task", "#7", "SENTINEL"] {

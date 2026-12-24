@@ -2,6 +2,25 @@
 
 All notable changes to **AI Handoff MCP** are documented in this file.
 
+## [1.1.0] - 2026-12-24
+
+### Added
+- **Handoffs go straight into a chat.** "Chat có sẵn" lists the chats of ChatGPT / Codex and Antigravity, those of the open project first. The message arrives in the chosen chat and the AI there starts on it, without pasting. Only the user can send, with a click in the app; no tool lets an AI do it.
+  - ChatGPT / Codex: through `codex queue`, which needs Codex 0.149 or later. The app then opens that chat.
+  - Antigravity: through a small plugin that the user turns on once in the app, and that the app removes again when it is turned off. The settings of Antigravity itself stay as they are.
+- "Chat mới", the default, opens a new chat in Claude or ChatGPT / Codex with the message typed in, so that Enter is enough. The message is on the clipboard as well.
+- The app asks before it sends to a chat that works in another folder. A message that nobody takes is withdrawn instead of arriving late, and the reason is shown.
+- `THIRD-PARTY-NOTICES.md`. Sending into chats is based on [Ui_Nexus_Agent](https://github.com/khangvicky/Ui_Nexus_Agent) by vuKhang (khangvicky), MIT License.
+
+### Changed
+- A handoff takes three steps on the main screen: which AI, what to do, and where to send it (a new chat, an existing one, or in the background). A line beside the button says what will happen and what is left for the user to do. This replaces the switch between "App → CLI" and "Chạy thẳng CLI".
+- `zod` 4 instead of 3, which has a known hole that can use up the memory with one huge request ([GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)). Here only an app that already has the Bearer Key could have sent one. The tools and their parameters stay the same.
+
+### Fixed
+- What the user types is what the AI is asked to do. The message used to end with a general sentence as well, such as "review the project in detail", even when the request was something else.
+- Clearing the history of one project, assigning old records to it and starting a pipeline are refused when another project was opened after the window asked. Before, they would have happened to that other project.
+- **Tự kết nối** for ChatGPT / Codex keeps out of the part of `config.toml` that another program has marked as its own, such as Ui_Nexus_Agent. That program would have removed the `ai-handoff` entry together with its own part.
+
 ## [1.0.3] - 2026-12-24
 
 ### Changed

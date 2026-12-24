@@ -1,7 +1,8 @@
 //! The core of the desktop app: settings, shared history, the MCP server process, and the local
-//! API behind the window (`api.rs`, `handoff.rs`).
+//! API behind the window (`api.rs`, `handoff.rs`, `chats.rs`).
 
 mod api;
+mod chats;
 mod handoff;
 
 use crate::autostart;
@@ -557,6 +558,12 @@ impl Backend {
         let tools = self.pipeline.refresh_tools();
         self.lock().channels_scanned = true;
         router::channels(&tools)
+    }
+
+    fn scan_channels_once(&self) {
+        if !self.lock().channels_scanned {
+            self.scan_channels();
+        }
     }
 
     fn exe_path(&self) -> PathBuf {

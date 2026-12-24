@@ -1034,11 +1034,15 @@ fn find_in_folders(program: &str, folders: impl Iterator<Item = PathBuf>) -> Opt
         .find(|file| file.is_file())
 }
 
+/// First program with this name on PATH. Not with `where`: it prints in the console's code page, which
+/// has no letters such as "ử", so a program below a folder with such a name was missed.
+pub fn find_on_path(program: &str) -> Option<PathBuf> {
+    find_in_folders(program, std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))
+}
+
 fn find_cli_binary(program: &str) -> Option<PathBuf> {
-    // 1. PATH. Not with `where`: it prints in the console's code page, which has no letters such as
-    //    "ử", so a CLI below a folder with such a name was missed.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(found) = find_in_folders(program, std::env::split_paths(&path)) {
+    // 1. PATH
+    if let Some(found) = find_on_path(program) {
         return Some(found);
     }
 
