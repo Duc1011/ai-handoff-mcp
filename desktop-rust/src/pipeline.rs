@@ -1,15 +1,17 @@
-use crate::backend::{hide_window, kill_process_tree};
-use crate::env_config::{clean_path_str, home_dir, normalize_key};
-use crate::hub::{append_audit_event, CreateTaskInput, HubStore};
+use crate::access::{self, Access};
+use crate::env_config::home_dir;
+use crate::hub::{append_audit_event, CreateTaskInput, Ending, HubStore};
+use crate::process::{for_each_line, hide_window, kill_and_reap};
+use crate::project::clean_project_dir;
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -57,6 +59,13 @@ pub struct StartPipelineRequest {
     pub step_timeout_sec: Option<u64>,
     #[serde(default)]
     pub auto_approve: Option<bool>,
+    // The next two are set by the app, never read from a request body.
+    /// Project whose history the run's tasks belong to.
+    #[serde(skip)]
+    pub project_dir: String,
+    /// Existing handoff task that a one-step run works on.
+    #[serde(skip)]
+    pub task_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,8 +134,9 @@ struct PipelineInner {
     state: PipelineState,
     log_ring: VecDeque<String>,
     cancel_requested: bool,
-    active_pid: Option<u32>,
     active_run_id: Option<String>,
+    /// A worker thread is still finishing: its task in the hub may not be up to date yet.
+    worker_running: bool,
 }
 
 impl PipelineInner {
@@ -136,8 +146,8 @@ impl PipelineInner {
             state: PipelineState::default(),
             log_ring: VecDeque::with_capacity(MAX_PIPELINE_LOG_LINES),
             cancel_requested: false,
-            active_pid: None,
             active_run_id: None,
+            worker_running: false,
         }
     }
 
@@ -162,17 +172,18 @@ impl PipelineInner {
 
 pub struct PipelineManager {
     data_dir: PathBuf,
-    hub: Arc<Mutex<HubStore>>,
+    hub: Arc<HubStore>,
     inner: Arc<Mutex<PipelineInner>>,
+    worker_done: Arc<Condvar>,
 }
 
 impl PipelineManager {
-    pub fn new(data_dir: PathBuf, hub: Arc<Mutex<HubStore>>) -> Self {
-        let tools = detect_all_clis();
+    pub fn new(data_dir: PathBuf, hub: Arc<HubStore>) -> Self {
         Self {
             data_dir,
             hub,
-            inner: Arc::new(Mutex::new(PipelineInner::new(tools))),
+            inner: Arc::new(Mutex::new(PipelineInner::new(Vec::new()))),
+            worker_done: Arc::new(Condvar::new()),
         }
     }
 
@@ -184,6 +195,7 @@ impl PipelineManager {
         }
     }
 
+    /// Look for the CLIs again. Starts several programs, so it is never done for a state request.
     pub fn refresh_tools(&self) -> Vec<CliToolInfo> {
         let tools = detect_all_clis();
         let mut inner = self.inner.lock().unwrap();
@@ -191,28 +203,35 @@ impl PipelineManager {
         tools
     }
 
+    /// Stop the running step and wait until its task has been closed in the hub.
+    pub fn stop_and_wait(&self, timeout: Duration) {
+        self.stop();
+        let inner = self.inner.lock().unwrap();
+        let _ = self.worker_done.wait_timeout_while(inner, timeout, |i| i.worker_running);
+    }
+
     pub fn clear(&self) -> Result<PipelineState, (u16, String)> {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         if inner.state.status == "running" {
             return Err((
                 409,
-                "Pipeline đang chạy. Vui lòng dừng trước khi xóa log.".to_string(),
+                "CLI đang chạy. Hãy dừng trước khi xóa.".to_string(),
             ));
         }
+        // A run that was just stopped may still be closing its task.
+        let (mut inner, _) =
+            self.worker_done.wait_timeout_while(inner, Duration::from_secs(8), |i| i.worker_running).unwrap();
         inner.clear_logs();
         inner.state = PipelineState::default();
         inner.cancel_requested = false;
-        inner.active_pid = None;
         inner.active_run_id = None;
         Ok(inner.state.clone())
     }
 
+    /// Ask the running step to stop. Its own thread ends the CLI and closes the task.
     pub fn stop(&self) -> PipelineState {
-        let pid_to_kill = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.state.status != "running" {
-                return inner.state.clone();
-            }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.state.status == "running" {
             inner.cancel_requested = true;
             inner.state.status = "cancelled".to_string();
             inner.state.error = Some("Đã dừng khẩn cấp theo yêu cầu người dùng.".to_string());
@@ -226,14 +245,7 @@ impl PipelineManager {
                 }
             }
             inner.push_log("[STOP] Đang hủy pipeline và kết thúc tiến trình con...");
-            inner.active_pid.take()
-        };
-
-        if let Some(pid) = pid_to_kill {
-            kill_process_tree(pid);
         }
-
-        let inner = self.inner.lock().unwrap();
         inner.state.clone()
     }
 
@@ -252,10 +264,7 @@ impl PipelineManager {
         }
 
         let max_steps = clamp_max_steps(req.max_steps);
-        let step_timeout_sec = clamp_step_timeout_sec(req.step_timeout_sec);
-        let auto_approve = req.auto_approve.unwrap_or(false);
-
-        let normalized_steps: Vec<(String, String)> = req
+        let steps: Vec<(String, String)> = req
             .steps
             .into_iter()
             .map(|s| (s.ai.trim().to_lowercase(), s.instruction.trim().to_string()))
@@ -263,11 +272,10 @@ impl PipelineManager {
             .take(max_steps)
             .collect();
 
-        if normalized_steps.is_empty() {
+        if steps.is_empty() {
             return Err((400, "Cần ít nhất 1 bước hợp lệ trong pipeline.".to_string()));
         }
-
-        for (ai, _) in &normalized_steps {
+        for (ai, _) in &steps {
             if !matches!(ai.as_str(), "claude" | "codex" | "gemini") {
                 return Err((
                     400,
@@ -278,9 +286,8 @@ impl PipelineManager {
 
         // Refresh tools once before launching so missing binaries fail fast with clear error.
         let tools = self.refresh_tools();
-        for (ai, _) in &normalized_steps {
-            let found = tools.iter().find(|t| &t.id == ai && t.found);
-            if found.is_none() {
+        for (ai, _) in &steps {
+            if !tools.iter().any(|t| &t.id == ai && t.found) {
                 return Err((
                     400,
                     format!(
@@ -291,10 +298,25 @@ impl PipelineManager {
             }
         }
 
+        self.launch(
+            Plan {
+                working_dir,
+                goal,
+                steps,
+                max_steps,
+                step_timeout: Duration::from_secs(clamp_step_timeout_sec(req.step_timeout_sec)),
+                auto_approve: req.auto_approve.unwrap_or(false),
+                project_dir: req.project_dir,
+                task_id: req.task_id,
+            },
+            tools,
+        )
+    }
+
+    fn launch(&self, plan: Plan, tools: Vec<CliToolInfo>) -> Result<PipelineState, (u16, String)> {
         let run_id = format!("run-{}", Utc::now().format("%Y%m%d-%H%M%S-%3f"));
-        let now = now_iso();
-        let total_steps = normalized_steps.len();
-        let steps_state: Vec<PipelineStepState> = normalized_steps
+        let steps_state: Vec<PipelineStepState> = plan
+            .steps
             .iter()
             .enumerate()
             .map(|(idx, (ai, instruction))| PipelineStepState {
@@ -312,530 +334,414 @@ impl PipelineManager {
 
         let initial_state = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.state.status == "running" {
+            if inner.state.status == "running" || inner.worker_running {
                 return Err((
                     409,
                     "Một pipeline khác đang chạy. Vui lòng đợi hoặc bấm Dừng khẩn cấp."
                         .to_string(),
                 ));
             }
+            inner.worker_running = true;
             inner.cancel_requested = false;
-            inner.active_pid = None;
             inner.active_run_id = Some(run_id.clone());
             inner.clear_logs();
             inner.state = PipelineState {
                 status: "running".to_string(),
                 run_id: Some(run_id.clone()),
-                working_dir: working_dir.to_string_lossy().to_string(),
-                goal: goal.clone(),
-                auto_approve,
-                max_steps,
-                step_timeout_sec,
+                working_dir: plan.working_dir.to_string_lossy().to_string(),
+                goal: plan.goal.clone(),
+                auto_approve: plan.auto_approve,
+                max_steps: plan.max_steps,
+                step_timeout_sec: plan.step_timeout.as_secs(),
                 current_step_index: Some(0),
-                total_steps,
+                total_steps: steps_state.len(),
                 steps: steps_state,
                 logs: Vec::new(),
                 error: None,
-                started_at: Some(now),
+                started_at: Some(now_iso()),
                 finished_at: None,
             };
             inner.push_log(&format!(
                 "[START] {} | {} bước | timeout {}s/bước | autoApprove={} | cwd={}",
                 run_id,
-                total_steps,
-                step_timeout_sec,
-                auto_approve,
-                working_dir.display()
+                plan.steps.len(),
+                plan.step_timeout.as_secs(),
+                plan.auto_approve,
+                plan.working_dir.display()
             ));
             inner.state.clone()
         };
 
-        let inner_arc = Arc::clone(&self.inner);
-        let hub_arc = Arc::clone(&self.hub);
-        let data_dir = self.data_dir.clone();
-
+        let run = Run {
+            inner: Arc::clone(&self.inner),
+            hub: Arc::clone(&self.hub),
+            data_dir: self.data_dir.clone(),
+            id: run_id,
+            working_dir: plan.working_dir,
+            goal: plan.goal,
+            total: plan.steps.len(),
+            step_timeout: plan.step_timeout,
+            auto_approve: plan.auto_approve,
+            project_dir: plan.project_dir,
+        };
+        let finished = WorkerGuard(Arc::clone(&self.inner), Arc::clone(&self.worker_done));
         thread::spawn(move || {
-            run_pipeline_worker(
-                inner_arc,
-                hub_arc,
-                data_dir,
-                run_id,
-                working_dir,
-                goal,
-                normalized_steps,
-                tools,
-                step_timeout_sec,
-                auto_approve,
-            );
+            let _finished = finished;
+            run.execute(plan.steps, tools, plan.task_id);
         });
 
         Ok(initial_state)
     }
 }
 
-fn run_pipeline_worker(
-    inner_arc: Arc<Mutex<PipelineInner>>,
-    hub_arc: Arc<Mutex<HubStore>>,
-    data_dir: PathBuf,
-    run_id: String,
+struct Plan {
     working_dir: PathBuf,
     goal: String,
     steps: Vec<(String, String)>,
-    tools: Vec<CliToolInfo>,
-    step_timeout_sec: u64,
+    max_steps: usize,
+    step_timeout: Duration,
     auto_approve: bool,
-) {
-    let total = steps.len();
-    let mut previous_ai: Option<String> = None;
-    let mut previous_summary: Option<String> = None;
+    project_dir: String,
+    task_id: Option<u64>,
+}
 
-    for (idx, (ai, instruction)) in steps.into_iter().enumerate() {
-        let step_num = idx + 1;
-        let tag = format!("[STEP {}/{} · {}]", step_num, total, ai.to_uppercase());
+/// Announces the end of a run however the worker thread ends.
+struct WorkerGuard(Arc<Mutex<PipelineInner>>, Arc<Condvar>);
 
-        // Check cancellation before starting step
-        {
-            let mut inner = inner_arc.lock().unwrap();
-            if inner.cancel_requested || inner.active_run_id.as_deref() != Some(&run_id) {
-                if let Some(st) = inner.state.steps.get_mut(idx) {
-                    st.status = "cancelled".to_string();
-                    st.finished_at = Some(now_iso());
-                }
-                inner.state.status = "cancelled".to_string();
-                inner.state.finished_at = Some(now_iso());
-                inner.active_pid = None;
-                inner.push_log(&format!("{} Đã hủy trước khi bắt đầu bước.", tag));
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).worker_running = false;
+        self.1.notify_all();
+    }
+}
+
+/// What a step has to report when it ends.
+enum StepEnd {
+    Done { summary: String },
+    Failed { message: String, for_log: String },
+    Cancelled,
+}
+
+struct Run {
+    inner: Arc<Mutex<PipelineInner>>,
+    hub: Arc<HubStore>,
+    data_dir: PathBuf,
+    id: String,
+    working_dir: PathBuf,
+    goal: String,
+    total: usize,
+    step_timeout: Duration,
+    auto_approve: bool,
+    project_dir: String,
+}
+
+impl Run {
+    fn log(&self, line: &str) {
+        self.inner.lock().unwrap().push_log(line);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.cancel_requested || inner.active_run_id.as_deref() != Some(&self.id)
+    }
+
+    fn execute(&self, steps: Vec<(String, String)>, tools: Vec<CliToolInfo>, given_task: Option<u64>) {
+        let mut previous: Option<(String, String)> = None;
+
+        for (idx, (ai, instruction)) in steps.into_iter().enumerate() {
+            let tag = format!("[STEP {}/{} · {}]", idx + 1, self.total, ai.to_uppercase());
+            let started = Instant::now();
+            // One handoff is one task: a one-step run works on the task that started it.
+            let given_task = given_task.filter(|_| self.total == 1);
+
+            if self.is_cancelled() {
+                self.finish_step(idx, &tag, &ai, given_task, None, started, StepEnd::Cancelled);
                 return;
             }
-            inner.state.current_step_index = Some(idx);
-            if let Some(st) = inner.state.steps.get_mut(idx) {
-                st.status = "running".to_string();
-                st.started_at = Some(now_iso());
-            }
-            inner.push_log(&format!("{} Bắt đầu thực thi...", tag));
-        }
-
-        let Some(tool) = tools.iter().find(|t| &t.id == &ai && t.found).cloned() else {
-            let msg = format!("Không tìm thấy CLI '{}'", ai);
-            mark_step_failed(&inner_arc, &run_id, idx, None, &msg);
-            return;
-        };
-
-        // Create & claim Hub task
-        let task_title = format!(
-            "[CLI {}/{}] {}",
-            step_num,
-            total,
-            truncate_chars(&goal, 70)
-        );
-        let from_ai = previous_ai.clone().unwrap_or_else(|| "user".to_string());
-        let task_id = {
-            let hub = hub_arc.lock().unwrap();
-            match hub.create_task(CreateTaskInput {
-                title: task_title,
-                from_ai: Some(from_ai.clone()),
-                to_ai: Some(ai.clone()),
-                summary_done: previous_summary.clone(),
-                files_changed: Vec::new(),
-                next_steps: if instruction.is_empty() {
-                    Some(goal.clone())
-                } else {
-                    Some(instruction.clone())
-                },
-                open_questions: None,
-                priority: Some("normal".to_string()),
-            }) {
-                Ok(t) => {
-                    let _ = hub.claim_task(t.id, &ai);
-                    Some(t.id)
-                }
+            let task = match given_task {
+                Some(id) => self.hub.start_run(id, &ai, &self.id),
+                None => self.create_step_task(idx, &ai, &instruction, previous.as_ref()),
+            };
+            let task_id = match task {
+                Ok(task) => task.id,
                 Err(err) => {
-                    let mut inner = inner_arc.lock().unwrap();
-                    inner.push_log(&format!("{} Cảnh báo Hub: {}", tag, err));
-                    None
+                    let message = format!("Không lưu được task nên chưa chạy CLI: {}", err);
+                    self.finish_step(idx, &tag, &ai, given_task, None, started, StepEnd::Failed { for_log: message.clone(), message });
+                    return;
                 }
-            }
-        };
+            };
 
-        if let Some(tid) = task_id {
-            let mut inner = inner_arc.lock().unwrap();
-            if let Some(st) = inner.state.steps.get_mut(idx) {
-                st.task_id = Some(tid);
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.state.current_step_index = Some(idx);
+                if let Some(st) = inner.state.steps.get_mut(idx) {
+                    st.status = "running".to_string();
+                    st.started_at = Some(now_iso());
+                    st.task_id = Some(task_id);
+                }
+                inner.push_log(&format!("{} Bắt đầu, task #{}", tag, task_id));
             }
-            inner.push_log(&format!("{} Đã tạo & nhận Hub task #{}", tag, tid));
+
+            let (exit_code, end) = match tools.iter().find(|t| t.id == ai && t.found) {
+                Some(tool) => self.run_cli(idx, &tag, tool, &instruction, previous.as_ref()),
+                None => {
+                    let message = format!("Không tìm thấy CLI '{}'", ai);
+                    (None, StepEnd::Failed { for_log: message.clone(), message })
+                }
+            };
+            let summary = match &end {
+                StepEnd::Done { summary } => Some(summary.clone()),
+                _ => None,
+            };
+            self.finish_step(idx, &tag, &ai, Some(task_id), exit_code, started, end);
+            match summary {
+                Some(summary) => previous = Some((ai, summary)),
+                None => return,
+            }
         }
+
+        let mut inner = self.inner.lock().unwrap();
+        if inner.active_run_id.as_deref() == Some(&self.id) && !inner.cancel_requested {
+            inner.state.status = "done".to_string();
+            inner.state.current_step_index = None;
+            inner.state.finished_at = Some(now_iso());
+            inner.push_log(&format!("[DONE] Pipeline {} hoàn thành tất cả {} bước.", self.id, self.total));
+        }
+    }
+
+    fn create_step_task(
+        &self,
+        idx: usize,
+        ai: &str,
+        instruction: &str,
+        previous: Option<&(String, String)>,
+    ) -> Result<crate::hub::Task, String> {
+        let task = self.hub.create_task(CreateTaskInput {
+            title: format!("[CLI {}/{}] {}", idx + 1, self.total, truncate_chars(&self.goal, 70)),
+            from_ai: previous.map_or("user", |(prev_ai, _)| prev_ai).to_string(),
+            to_ai: ai.to_string(),
+            summary_done: previous.map(|(_, summary)| summary.clone()).unwrap_or_default(),
+            next_steps: if instruction.is_empty() { &self.goal } else { instruction }.to_string(),
+            project_dir: self.project_dir.clone(),
+            ..CreateTaskInput::default()
+        })?;
+        self.hub.start_run(task.id, ai, &self.id)
+    }
+
+    /// Run one CLI to its end. Returns its exit code and the outcome.
+    fn run_cli(
+        &self,
+        idx: usize,
+        tag: &str,
+        tool: &CliToolInfo,
+        instruction: &str,
+        previous: Option<&(String, String)>,
+    ) -> (Option<i32>, StepEnd) {
+        let ai = tool.id.as_str();
+        let step_num = idx + 1;
+        let failed = |message: String| StepEnd::Failed { for_log: message.clone(), message };
 
         let prompt = build_step_prompt(
-            &goal,
+            &self.goal,
             step_num,
-            total,
-            &ai,
-            &instruction,
-            previous_ai.as_deref(),
-            previous_summary.as_deref(),
-            &working_dir.to_string_lossy(),
+            self.total,
+            ai,
+            instruction,
+            previous.map(|(prev_ai, _)| prev_ai.as_str()),
+            previous.map(|(_, summary)| summary.as_str()),
+            &self.working_dir.to_string_lossy(),
         );
+        let codex_out_file = (ai == "codex")
+            .then(|| std::env::temp_dir().join(format!("ai_handoff_codex_{}_{}.txt", self.id, step_num)));
 
-        let codex_out_file = if ai == "codex" {
-            Some(std::env::temp_dir().join(format!(
-                "ai_handoff_codex_{}_{}.txt",
-                run_id, step_num
-            )))
-        } else {
-            None
-        };
-
-        let mut cmd = build_cli_command(
-            &tool,
-            &working_dir,
-            auto_approve,
-            codex_out_file.as_deref(),
-        );
-        cmd.current_dir(&working_dir)
+        let mut cmd = build_cli_command(tool, &self.working_dir, self.auto_approve, codex_out_file.as_deref());
+        cmd.current_dir(&self.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         hide_window(&mut cmd);
 
-        let step_started = Instant::now();
+        if self.is_cancelled() {
+            return (None, StepEnd::Cancelled);
+        }
+        let started = Instant::now();
         let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                let msg = format!("Không thể khởi chạy {} CLI: {}", ai, err);
-                if let Some(tid) = task_id {
-                    let hub = hub_arc.lock().unwrap();
-                    let _ = hub.add_task_note(tid, &ai, &msg);
-                }
-                let _ = append_audit_event(
-                    &data_dir,
-                    &serde_json::json!({
-                        "ts": now_iso(),
-                        "tool": "pipeline_step",
-                        "ok": false,
-                        "durationMs": step_started.elapsed().as_millis() as u64,
-                        "error": msg,
-                        "args": {
-                            "runId": run_id,
-                            "step": step_num,
-                            "total": total,
-                            "ai": ai,
-                            "taskId": task_id,
-                            "workingDir": working_dir.to_string_lossy(),
-                        }
-                    }),
-                );
-                mark_step_failed(&inner_arc, &run_id, idx, None, &msg);
-                return;
-            }
+            Ok(child) => child,
+            Err(err) => return (None, failed(format!("Không thể khởi chạy {} CLI: {}", ai, err))),
         };
 
-        let pid = child.id();
-        {
-            let mut inner = inner_arc.lock().unwrap();
-            if inner.cancel_requested || inner.active_run_id.as_deref() != Some(&run_id) {
-                drop(inner);
-                kill_process_tree(pid);
-                if let Some(tid) = task_id {
-                    let hub = hub_arc.lock().unwrap();
-                    let _ = hub.add_task_note(tid, &ai, "Cancelled before sending prompt");
-                }
-                return;
-            }
-            inner.active_pid = Some(pid);
-        }
-
-        // Write prompt via stdin in a helper thread to avoid pipe deadlocks on large prompts.
+        // Write the prompt from its own thread so a full pipe cannot block the step.
         if let Some(mut stdin) = child.stdin.take() {
-            let prompt_bytes = prompt.into_bytes();
             thread::spawn(move || {
-                let _ = stdin.write_all(&prompt_bytes);
+                let _ = stdin.write_all(prompt.as_bytes());
                 let _ = stdin.flush();
-                drop(stdin);
             });
         }
+        let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let readers = [
+            child.stdout.take().map(|pipe| self.follow(pipe, tag.to_string(), &stdout)),
+            child.stderr.take().map(|pipe| self.follow(pipe, format!("{} [stderr]", tag), &stderr)),
+        ];
 
-        let captured_stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let captured_stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
-
-        let out_handle = child.stdout.take().map(|out| {
-            let inner_c = Arc::clone(&inner_arc);
-            let buf_c = Arc::clone(&captured_stdout);
-            let tag_c = tag.clone();
-            thread::spawn(move || {
-                let mut reader = BufReader::new(out);
-                let mut raw = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut raw) {
-                    if n == 0 {
-                        break;
-                    }
-                    let line = String::from_utf8_lossy(&raw).to_string();
-                    raw.clear();
-                    append_capped_bytes(&buf_c, line.as_bytes(), MAX_OUTPUT_CAPTURE_BYTES);
-                    let mut inner = inner_c.lock().unwrap();
-                    inner.push_log(&format!("{} {}", tag_c, line));
-                }
-            })
-        });
-
-        let err_handle = child.stderr.take().map(|err| {
-            let inner_c = Arc::clone(&inner_arc);
-            let buf_c = Arc::clone(&captured_stderr);
-            let tag_c = tag.clone();
-            thread::spawn(move || {
-                let mut reader = BufReader::new(err);
-                let mut raw = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut raw) {
-                    if n == 0 {
-                        break;
-                    }
-                    let line = String::from_utf8_lossy(&raw).to_string();
-                    raw.clear();
-                    append_capped_bytes(&buf_c, line.as_bytes(), MAX_OUTPUT_CAPTURE_BYTES);
-                    let mut inner = inner_c.lock().unwrap();
-                    inner.push_log(&format!("{} [stderr] {}", tag_c, line));
-                }
-            })
-        });
-
-        let deadline = step_started + Duration::from_secs(step_timeout_sec);
-        let mut timed_out = false;
-        let mut cancelled = false;
-        let mut exit_code: Option<i32> = None;
-
-        loop {
+        let mut cut_short = None;
+        let exit_code = loop {
             match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_code = status.code();
-                    break;
-                }
-                Ok(None) => {
-                    let should_cancel = {
-                        let inner = inner_arc.lock().unwrap();
-                        inner.cancel_requested || inner.active_run_id.as_deref() != Some(&run_id)
-                    };
-                    if should_cancel {
-                        cancelled = true;
-                        kill_process_tree(pid);
-                        let _ = child.wait();
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        kill_process_tree(pid);
-                        let _ = child.wait();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(150));
-                }
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => {}
                 Err(err) => {
-                    let mut inner = inner_arc.lock().unwrap();
-                    inner.push_log(&format!("{} Lỗi theo dõi tiến trình: {}", tag, err));
-                    break;
+                    kill_and_reap(&mut child);
+                    return (None, failed(format!("Lỗi theo dõi tiến trình {}: {}", ai, err)));
                 }
             }
-        }
-
-        {
-            let mut inner = inner_arc.lock().unwrap();
-            if inner.active_pid == Some(pid) {
-                inner.active_pid = None;
+            if self.is_cancelled() {
+                cut_short = Some(StepEnd::Cancelled);
+            } else if started.elapsed() >= self.step_timeout {
+                cut_short = Some(failed(format!(
+                    "Quá thời gian chờ ({}s) ở bước {}/{} ({}).",
+                    self.step_timeout.as_secs(),
+                    step_num,
+                    self.total,
+                    ai
+                )));
             }
-        }
-
-        if let Some(h) = out_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = err_handle {
-            let _ = h.join();
-        }
-
-        let duration_ms = step_started.elapsed().as_millis() as u64;
-
-        let stdout_text = {
-            let guard = captured_stdout.lock().unwrap();
-            strip_ansi(&String::from_utf8_lossy(&guard))
+            if cut_short.is_some() {
+                kill_and_reap(&mut child);
+                break None;
+            }
+            thread::sleep(Duration::from_millis(150));
         };
-        let stderr_text = {
-            let guard = captured_stderr.lock().unwrap();
-            strip_ansi(&String::from_utf8_lossy(&guard))
-        };
+        // A program the CLI left in the background can keep the pipes open: do not wait for it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while readers.iter().flatten().any(|r| !r.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
 
-        let codex_file_summary = codex_out_file.as_ref().and_then(|p| {
+        let codex_summary = codex_out_file.as_ref().and_then(|p| {
             let content = fs::read_to_string(p).ok();
             let _ = fs::remove_file(p);
             content.map(|s| strip_ansi(&s).trim().to_string()).filter(|s| !s.is_empty())
         });
+        if let Some(end) = cut_short {
+            return (exit_code, end);
+        }
+        // The CLI may have been ended by the same request before the loop noticed it.
+        if exit_code != Some(0) && self.is_cancelled() {
+            return (exit_code, StepEnd::Cancelled);
+        }
 
-        let raw_summary = if let Some(s) = codex_file_summary {
-            s
-        } else if !stdout_text.trim().is_empty() {
-            stdout_text.trim().to_string()
+        let text = |buf: &Arc<Mutex<Vec<u8>>>| strip_ansi(&String::from_utf8_lossy(&buf.lock().unwrap())).trim().to_string();
+        let output = codex_summary
+            .or_else(|| Some(text(&stdout)).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| text(&stderr));
+        let summary = trim_tail_chars(&output, MAX_SUMMARY_CHARS);
+
+        if exit_code == Some(0) {
+            let summary = if summary.is_empty() {
+                format!("{} đã hoàn thành bước {}/{} (exit 0).", ai, step_num, self.total)
+            } else {
+                summary
+            };
+            return (exit_code, StepEnd::Done { summary });
+        }
+        let code = exit_code.map_or("?".to_string(), |c| c.to_string());
+        let for_log = format!("Bước {}/{} ({}) thoát với mã {}.", step_num, self.total, ai, code);
+        let message = if summary.is_empty() {
+            for_log.clone()
         } else {
-            stderr_text.trim().to_string()
+            format!("{} {}", for_log, truncate_chars(&summary, 280))
         };
-        let summary = trim_tail_chars(&raw_summary, MAX_SUMMARY_CHARS);
-
-        if cancelled {
-            if let Some(tid) = task_id {
-                let hub = hub_arc.lock().unwrap();
-                let _ = hub.add_task_note(tid, &ai, "Pipeline đã bị dừng khẩn cấp (cancelled).");
-            }
-            let _ = append_audit_event(
-                &data_dir,
-                &serde_json::json!({
-                    "ts": now_iso(),
-                    "tool": "pipeline_step",
-                    "ok": false,
-                    "durationMs": duration_ms,
-                    "error": "cancelled",
-                    "args": {
-                        "runId": run_id,
-                        "step": step_num,
-                        "total": total,
-                        "ai": ai,
-                        "taskId": task_id,
-                        "workingDir": working_dir.to_string_lossy(),
-                    }
-                }),
-            );
-            let mut inner = inner_arc.lock().unwrap();
-            if inner.active_run_id.as_deref() == Some(&run_id) {
-                if let Some(st) = inner.state.steps.get_mut(idx) {
-                    st.status = "cancelled".to_string();
-                    st.finished_at = Some(now_iso());
-                    st.exit_code = exit_code;
-                    st.summary = summary;
-                }
-                inner.state.status = "cancelled".to_string();
-                inner.state.finished_at = Some(now_iso());
-                inner.push_log(&format!("{} Đã dừng khẩn cấp.", tag));
-            }
-            return;
-        }
-
-        if timed_out {
-            let msg = format!("Quá thời gian chờ ({}s) ở bước {}/{} ({}).", step_timeout_sec, step_num, total, ai);
-            if let Some(tid) = task_id {
-                let hub = hub_arc.lock().unwrap();
-                let _ = hub.add_task_note(tid, &ai, &msg);
-            }
-            let _ = append_audit_event(
-                &data_dir,
-                &serde_json::json!({
-                    "ts": now_iso(),
-                    "tool": "pipeline_step",
-                    "ok": false,
-                    "durationMs": duration_ms,
-                    "error": msg,
-                    "args": {
-                        "runId": run_id,
-                        "step": step_num,
-                        "total": total,
-                        "ai": ai,
-                        "taskId": task_id,
-                        "workingDir": working_dir.to_string_lossy(),
-                    }
-                }),
-            );
-            mark_step_failed(&inner_arc, &run_id, idx, exit_code, &msg);
-            return;
-        }
-
-        let succeeded = exit_code == Some(0);
-        if succeeded {
-            let final_summary = if summary.is_empty() {
-                format!("{} đã hoàn thành bước {}/{} (exit 0).", ai, step_num, total)
-            } else {
-                summary.clone()
-            };
-            if let Some(tid) = task_id {
-                let hub = hub_arc.lock().unwrap();
-                let _ = hub.complete_task(tid, &ai, &final_summary, Vec::new());
-            }
-            let _ = append_audit_event(
-                &data_dir,
-                &serde_json::json!({
-                    "ts": now_iso(),
-                    "tool": "pipeline_step",
-                    "ok": true,
-                    "durationMs": duration_ms,
-                    "args": {
-                        "runId": run_id,
-                        "step": step_num,
-                        "total": total,
-                        "ai": ai,
-                        "taskId": task_id,
-                        "exitCode": exit_code,
-                        "workingDir": working_dir.to_string_lossy(),
-                    }
-                }),
-            );
-            {
-                let mut inner = inner_arc.lock().unwrap();
-                if let Some(st) = inner.state.steps.get_mut(idx) {
-                    st.status = "done".to_string();
-                    st.summary = final_summary.clone();
-                    st.exit_code = exit_code;
-                    st.finished_at = Some(now_iso());
-                }
-                inner.push_log(&format!(
-                    "{} Hoàn thành (exit 0, {:.1}s).",
-                    tag,
-                    duration_ms as f64 / 1000.0
-                ));
-            }
-            previous_ai = Some(ai);
-            previous_summary = Some(final_summary);
-        } else {
-            let code_label = exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "?".to_string());
-            let err_msg = if !summary.is_empty() {
-                format!(
-                    "Bước {}/{} ({}) thoát với mã {}: {}",
-                    step_num,
-                    total,
-                    ai,
-                    code_label,
-                    truncate_chars(&summary, 280)
-                )
-            } else {
-                format!("Bước {}/{} ({}) thoát với mã {}.", step_num, total, ai, code_label)
-            };
-            if let Some(tid) = task_id {
-                let hub = hub_arc.lock().unwrap();
-                let _ = hub.add_task_note(tid, &ai, &err_msg);
-            }
-            let _ = append_audit_event(
-                &data_dir,
-                &serde_json::json!({
-                    "ts": now_iso(),
-                    "tool": "pipeline_step",
-                    "ok": false,
-                    "durationMs": duration_ms,
-                    "error": err_msg,
-                    "args": {
-                        "runId": run_id,
-                        "step": step_num,
-                        "total": total,
-                        "ai": ai,
-                        "taskId": task_id,
-                        "exitCode": exit_code,
-                        "workingDir": working_dir.to_string_lossy(),
-                    }
-                }),
-            );
-            mark_step_failed(&inner_arc, &run_id, idx, exit_code, &err_msg);
-            return;
-        }
+        (exit_code, StepEnd::Failed { message, for_log })
     }
 
-    let mut inner = inner_arc.lock().unwrap();
-    if inner.active_run_id.as_deref() == Some(&run_id) && !inner.cancel_requested {
-        inner.state.status = "done".to_string();
-        inner.state.current_step_index = None;
-        inner.state.finished_at = Some(now_iso());
-        inner.push_log(&format!("[DONE] Pipeline {} hoàn thành tất cả {} bước.", run_id, total));
+    /// Copy a pipe line by line to the live log and to a capped buffer.
+    fn follow(&self, pipe: impl std::io::Read + Send + 'static, tag: String, buffer: &Arc<Mutex<Vec<u8>>>) -> JoinHandle<()> {
+        let (inner, buffer) = (Arc::clone(&self.inner), Arc::clone(buffer));
+        thread::spawn(move || {
+            for_each_line(pipe, |line| {
+                append_capped_bytes(&buffer, line.as_bytes(), MAX_OUTPUT_CAPTURE_BYTES);
+                inner.lock().unwrap().push_log(&format!("{} {}", tag, line));
+            })
+        })
+    }
+
+    /// Record the outcome in all three places: the hub task, the audit log and the live state.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_step(
+        &self,
+        idx: usize,
+        tag: &str,
+        ai: &str,
+        task_id: Option<u64>,
+        exit_code: Option<i32>,
+        started: Instant,
+        end: StepEnd,
+    ) {
+        if let Some(id) = task_id {
+            let saved = match &end {
+                StepEnd::Done { summary } => self.hub.complete_task(id, ai, summary),
+                StepEnd::Failed { message, .. } => self.hub.end_task(id, ai, Ending::Failed, message),
+                StepEnd::Cancelled => self.hub.end_task(id, ai, Ending::Cancelled, "Người dùng đã dừng CLI."),
+            };
+            if let Err(err) = saved {
+                self.log(&format!("[ERROR] Chưa cập nhật được task #{}: {}", id, err));
+            }
+        }
+
+        // The audit log says what happened, not what the CLI printed.
+        let error = match &end {
+            StepEnd::Done { .. } => None,
+            StepEnd::Failed { for_log, .. } => Some(for_log.as_str()),
+            StepEnd::Cancelled => Some("cancelled"),
+        };
+        let audit = append_audit_event(
+            &self.data_dir,
+            &serde_json::json!({
+                "ts": now_iso(),
+                "tool": "pipeline_step",
+                "ok": error.is_none(),
+                "durationMs": started.elapsed().as_millis() as u64,
+                "error": error,
+                "args": {
+                    "runId": self.id,
+                    "step": idx + 1,
+                    "total": self.total,
+                    "ai": ai,
+                    "taskId": task_id,
+                    "exitCode": exit_code,
+                    "projectDir": self.working_dir.to_string_lossy(),
+                }
+            }),
+        );
+        if let Err(err) = audit {
+            self.log(&format!("[ERROR] {}", err));
+        }
+
+        match end {
+            StepEnd::Failed { message, .. } => mark_step_failed(&self.inner, &self.id, idx, exit_code, &message),
+            StepEnd::Done { summary } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(st) = inner.state.steps.get_mut(idx) {
+                    st.status = "done".to_string();
+                    st.summary = summary;
+                    st.exit_code = exit_code;
+                    st.finished_at = Some(now_iso());
+                }
+                inner.push_log(&format!("{} Hoàn thành ({:.1}s).", tag, started.elapsed().as_secs_f64()));
+            }
+            StepEnd::Cancelled => {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.active_run_id.as_deref() == Some(&self.id) {
+                    if let Some(st) = inner.state.steps.get_mut(idx) {
+                        st.status = "cancelled".to_string();
+                        st.finished_at = Some(now_iso());
+                    }
+                    inner.state.status = "cancelled".to_string();
+                    inner.state.finished_at = Some(now_iso());
+                    inner.push_log(&format!("{} Đã dừng khẩn cấp.", tag));
+                }
+            }
+        }
     }
 }
 
@@ -859,7 +765,6 @@ fn mark_step_failed(
     inner.state.status = "failed".to_string();
     inner.state.error = Some(msg.to_string());
     inner.state.finished_at = Some(now_iso());
-    inner.active_pid = None;
     inner.push_log(&format!("[ERROR] {}", msg));
 }
 
@@ -873,77 +778,6 @@ pub fn clamp_step_timeout_sec(val: Option<u64>) -> u64 {
         .clamp(MIN_STEP_TIMEOUT_SEC, MAX_STEP_TIMEOUT_SEC)
 }
 
-fn strip_windows_verbatim_prefix(path_str: &str) -> String {
-    if cfg!(windows) {
-        if let Some(rest) = path_str.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{}", rest);
-        }
-        if let Some(rest) = path_str.strip_prefix(r"\\?\") {
-            return rest.to_string();
-        }
-    }
-    path_str.to_string()
-}
-
-fn normalize_for_boundary(p: &str) -> String {
-    let stripped = strip_windows_verbatim_prefix(p);
-    let cleaned = clean_path_str(&stripped);
-    normalize_key(&cleaned)
-}
-
-fn is_path_within(target_norm: &str, base_norm: &str) -> bool {
-    if target_norm.is_empty() || base_norm.is_empty() {
-        return false;
-    }
-    if target_norm == base_norm {
-        return true;
-    }
-    let sep = if cfg!(windows) { '\\' } else { '/' };
-    let base_trimmed = base_norm.trim_end_matches(sep);
-    if base_trimmed.is_empty() {
-        return target_norm.starts_with(sep);
-    }
-    if target_norm.starts_with(base_trimmed) {
-        let rest = &target_norm[base_trimmed.len()..];
-        return rest.starts_with(sep);
-    }
-    false
-}
-
-pub fn validate_working_dir_against_lists(
-    target_str: &str,
-    allowed_roots: &[String],
-    denied_paths: &[String],
-) -> Result<(), String> {
-    let target_norm = normalize_for_boundary(target_str);
-    if target_norm.is_empty() {
-        return Err("Thư mục làm việc không được để trống.".to_string());
-    }
-
-    let allowed_ok = allowed_roots.iter().any(|root| {
-        let root_norm = normalize_for_boundary(root);
-        is_path_within(&target_norm, &root_norm)
-    });
-    if !allowed_ok {
-        return Err(format!(
-            "Thư mục làm việc nằm ngoài danh sách được phép (MCP_ALLOWED_ROOTS): {}",
-            target_str
-        ));
-    }
-
-    for deny in denied_paths {
-        let deny_norm = normalize_for_boundary(deny);
-        if is_path_within(&target_norm, &deny_norm) {
-            return Err(format!(
-                "Thư mục làm việc nằm trong danh sách bị chặn (MCP_DENY_PATHS): {}",
-                deny
-            ));
-        }
-    }
-
-    Ok(())
-}
-
 pub fn validate_working_dir(
     raw: &str,
     allowed_roots: &[String],
@@ -953,47 +787,21 @@ pub fn validate_working_dir(
     if trimmed.is_empty() {
         return Err("Vui lòng chọn thư mục làm việc (workingDir).".to_string());
     }
-    let candidate = PathBuf::from(trimmed);
-    if !candidate.exists() {
+    let candidate = Path::new(trimmed);
+    if !candidate.is_dir() {
         return Err(format!("Thư mục không tồn tại: {}", trimmed));
     }
-    if !candidate.is_dir() {
-        return Err(format!("Đường dẫn không phải thư mục: {}", trimmed));
+    match access::check(trimmed, allowed_roots, denied_paths) {
+        Access::Allowed => {}
+        Access::Outside => {
+            return Err(format!("Thư mục làm việc nằm ngoài dự án và các thư mục đã cấp quyền: {}", trimmed))
+        }
+        Access::Blocked(deny) => {
+            return Err(format!("Thư mục làm việc nằm trong đường dẫn bị khóa (MCP_DENY_PATHS): {}", deny))
+        }
     }
-
-    let canonical_target = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-    let target_str = strip_windows_verbatim_prefix(&canonical_target.to_string_lossy());
-
-    let resolved_allowed: Vec<String> = allowed_roots
-        .iter()
-        .map(|r| {
-            let p = PathBuf::from(r.trim());
-            if p.exists() {
-                fs::canonicalize(&p)
-                    .map(|c| strip_windows_verbatim_prefix(&c.to_string_lossy()))
-                    .unwrap_or_else(|_| r.clone())
-            } else {
-                r.clone()
-            }
-        })
-        .collect();
-
-    let resolved_denied: Vec<String> = denied_paths
-        .iter()
-        .map(|d| {
-            let p = PathBuf::from(d.trim());
-            if p.exists() {
-                fs::canonicalize(&p)
-                    .map(|c| strip_windows_verbatim_prefix(&c.to_string_lossy()))
-                    .unwrap_or_else(|_| d.clone())
-            } else {
-                d.clone()
-            }
-        })
-        .collect();
-
-    validate_working_dir_against_lists(&target_str, &resolved_allowed, &resolved_denied)?;
-    Ok(PathBuf::from(target_str))
+    let real = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    Ok(PathBuf::from(clean_project_dir(&real.to_string_lossy())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1121,6 +929,7 @@ pub fn build_cli_command(
     }
 }
 
+#[cfg(windows)]
 fn quote_cmd_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
@@ -1159,42 +968,28 @@ fn build_windows_cmd_script_command(script_path: &str, args: &[String]) -> Comma
     cmd
 }
 
-pub fn detect_all_clis() -> Vec<CliToolInfo> {
-    vec![
-        detect_cli("claude", "Claude CLI"),
-        detect_cli("codex", "Codex CLI"),
-        detect_cli("gemini", "Gemini CLI"),
-    ]
+fn detect_all_clis() -> Vec<CliToolInfo> {
+    let known = [("claude", "Claude CLI"), ("codex", "Codex CLI"), ("gemini", "Gemini CLI")];
+    let lookups = known.map(|(id, name)| thread::spawn(move || detect_cli(id, name)));
+    lookups.into_iter().filter_map(|lookup| lookup.join().ok()).collect()
+}
+
+/// First program with this name in the given folders.
+fn find_in_folders(id: &str, folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    // npm also installs a shell script without extension, which Windows cannot start.
+    let extensions: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
+    folders
+        .filter(|folder| folder.is_absolute())
+        .flat_map(|folder| extensions.iter().map(move |ext| folder.join(format!("{}{}", id, ext))))
+        .find(|file| file.is_file())
 }
 
 fn find_cli_binary(id: &str) -> Option<PathBuf> {
-    // 1. Check `where <id>` first
-    let mut where_cmd = Command::new("where");
-    where_cmd.arg(id).stdin(Stdio::null()).stderr(Stdio::null());
-    hide_window(&mut where_cmd);
-    if let Ok(output) = where_cmd.output() {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut candidates: Vec<PathBuf> = stdout
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-                .collect();
-            // On Windows, prefer .exe/.cmd over extensionless sh wrapper script from npm.
-            if cfg!(windows) && candidates.len() > 1 {
-                if let Some(pos) = candidates.iter().position(|p| {
-                    let s = p.to_string_lossy().to_ascii_lowercase();
-                    s.ends_with(".exe") || s.ends_with(".cmd")
-                }) {
-                    return Some(candidates.remove(pos));
-                }
-            }
-            if let Some(first) = candidates.into_iter().next() {
-                return Some(first);
-            }
-        }
+    // 1. PATH. Not with `where`: it prints in the console's code page, which has no letters such as
+    //    "ử", so a CLI below a folder with such a name was missed.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(found) = find_in_folders(id, std::env::split_paths(&path)) {
+        return Some(found);
     }
 
     // 2. Fallback to well-known Windows install locations
@@ -1269,7 +1064,7 @@ fn detect_cli(id: &str, name: &str) -> CliToolInfo {
                 id: id.to_string(),
                 name: name.to_string(),
                 found: true,
-                path: Some(clean_path_str(&path.to_string_lossy())),
+                path: Some(clean_project_dir(&path.to_string_lossy())),
                 version,
             }
         }
@@ -1344,6 +1139,7 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::testing::TempDir;
 
     #[test]
     fn clamp_limits_behave_correctly() {
@@ -1358,69 +1154,165 @@ mod tests {
         assert_eq!(clamp_step_timeout_sec(Some(99_999)), 1800);
     }
 
-    #[test]
-    fn working_dir_sandbox_validation_enforces_boundaries_and_denies() {
-        let allowed = vec![r"C:\Users\ADMIN\Source".to_string()];
-        let denied = vec![
-            r"C:\Users\ADMIN\Source\secrets".to_string(),
-            r"C:\Users\ADMIN\.ssh".to_string(),
-        ];
+    /// A manager whose "claude" CLI is a small script, plus one handoff task to run.
+    struct Bench {
+        dir: TempDir,
+        hub: Arc<HubStore>,
+        manager: PipelineManager,
+        task_id: u64,
+    }
 
-        assert!(validate_working_dir_against_lists(
-            r"C:\Users\ADMIN\Source",
-            &allowed,
-            &denied
-        )
-        .is_ok());
-
-        // Nested allowed path (different casing on Windows)
-        if cfg!(windows) {
-            assert!(validate_working_dir_against_lists(
-                r"c:\users\admin\source\my-app",
-                &allowed,
-                &denied
-            )
-            .is_ok());
-        } else {
-            assert!(validate_working_dir_against_lists(
-                r"C:\Users\ADMIN\Source\my-app",
-                &allowed,
-                &denied
-            )
-            .is_ok());
+    impl Bench {
+        fn new(label: &str) -> Self {
+            let dir = TempDir::new(label);
+            let hub = Arc::new(HubStore::new(&dir.join("data")));
+            let task_id = hub
+                .create_task(CreateTaskInput {
+                    title: "Handoff".to_string(),
+                    to_ai: "claude".to_string(),
+                    project_dir: dir.path().to_string_lossy().to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id;
+            let manager = PipelineManager {
+                data_dir: dir.join("data"),
+                hub: Arc::clone(&hub),
+                inner: Arc::new(Mutex::new(PipelineInner::new(Vec::new()))),
+                worker_done: Arc::new(Condvar::new()),
+            };
+            Self { dir, hub, manager, task_id }
         }
 
-        // Outside root rejected
-        assert!(validate_working_dir_against_lists(
-            r"D:\Other\Project",
-            &allowed,
-            &denied
-        )
-        .is_err());
+        fn launch(&self, script: (&str, &str), timeout: Duration, steps: usize) {
+            let file = self.dir.join(if cfg!(windows) { "claude.cmd" } else { "claude.sh" });
+            let content = if cfg!(windows) { format!("@echo off\r\n{}\r\n", script.1) } else { format!("#!/bin/sh\n{}\n", script.0) };
+            fs::write(&file, content).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let tool = CliToolInfo {
+                id: "claude".to_string(),
+                name: "Claude CLI".to_string(),
+                found: true,
+                path: Some(file.to_string_lossy().to_string()),
+                version: None,
+            };
+            let plan = Plan {
+                working_dir: self.dir.path().to_path_buf(),
+                goal: "Goal".to_string(),
+                steps: vec![("claude".to_string(), "Step".to_string()); steps],
+                max_steps: steps,
+                step_timeout: timeout,
+                auto_approve: false,
+                project_dir: self.dir.path().to_string_lossy().to_string(),
+                task_id: Some(self.task_id),
+            };
+            self.manager.launch(plan, vec![tool]).expect("launch");
+        }
 
-        // Prefix collision rejected: Source2 is NOT inside Source
-        assert!(validate_working_dir_against_lists(
-            r"C:\Users\ADMIN\Source2",
-            &allowed,
-            &denied
-        )
-        .is_err());
+        fn wait(&self) -> PipelineState {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.manager.inner.lock().unwrap().worker_running {
+                assert!(Instant::now() < deadline, "the run did not end");
+                thread::sleep(Duration::from_millis(20));
+            }
+            self.manager.snapshot().pipeline
+        }
 
-        // Denied path rejected
-        assert!(validate_working_dir_against_lists(
-            r"C:\Users\ADMIN\Source\secrets",
-            &allowed,
-            &denied
-        )
-        .is_err());
+        fn tasks(&self) -> Vec<crate::hub::Task> {
+            let mut tasks = self.hub.snapshot(&self.dir.path().to_string_lossy()).unwrap().tasks;
+            tasks.reverse();
+            tasks
+        }
+    }
 
-        // Nested inside denied path rejected
-        assert!(validate_working_dir_against_lists(
-            r"C:\Users\ADMIN\Source\secrets\prod",
-            &allowed,
-            &denied
-        )
-        .is_err());
+    const OK: (&str, &str) = ("cat > /dev/null; echo 'work finished'", "echo work finished");
+    const FAIL: (&str, &str) = ("cat > /dev/null; echo 'secret output'; exit 3", "echo secret output\r\nexit /b 3");
+    const HANG: (&str, &str) = ("sleep 30", "ping -n 30 127.0.0.1 > nul");
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn one_handoff_uses_one_task_and_completes_it() {
+        let bench = Bench::new("run_ok");
+        bench.launch(OK, LONG, 1);
+        assert_eq!(bench.wait().status, "done");
+        let tasks = bench.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!((tasks[0].id, tasks[0].status.as_str()), (bench.task_id, "done"));
+        assert!(tasks[0].result_summary.contains("work finished"));
+        assert_eq!(tasks[0].run_id, None);
+    }
+
+    #[test]
+    fn a_failing_cli_closes_the_task_and_keeps_its_output_out_of_the_audit_log() {
+        let bench = Bench::new("run_fail");
+        bench.launch(FAIL, LONG, 1);
+        let state = bench.wait();
+        assert_eq!((state.status.as_str(), state.steps[0].exit_code), ("failed", Some(3)));
+        let task = &bench.tasks()[0];
+        assert_eq!(task.status, "failed");
+        assert!(task.notes.last().unwrap().note.contains("secret output"));
+        let audit = fs::read_to_string(bench.dir.join("data/audit.jsonl")).unwrap();
+        assert!(audit.contains("thoát với mã 3") && !audit.contains("secret output"));
+    }
+
+    #[test]
+    fn a_timeout_closes_the_task() {
+        let bench = Bench::new("run_timeout");
+        bench.launch(HANG, Duration::from_millis(400), 1);
+        assert_eq!(bench.wait().status, "failed");
+        let task = &bench.tasks()[0];
+        assert_eq!(task.status, "failed");
+        assert!(task.notes.last().unwrap().note.contains("Quá thời gian chờ"));
+    }
+
+    #[test]
+    fn stopping_a_run_cancels_its_task_before_the_app_exits() {
+        let bench = Bench::new("run_stop");
+        bench.launch(HANG, LONG, 1);
+        thread::sleep(Duration::from_millis(400));
+        bench.manager.stop_and_wait(Duration::from_secs(10));
+        assert_eq!(bench.manager.snapshot().pipeline.status, "cancelled");
+        assert_eq!(bench.tasks()[0].status, "cancelled");
+    }
+
+    #[test]
+    fn a_pipeline_of_several_steps_has_one_task_per_step() {
+        let bench = Bench::new("run_steps");
+        bench.launch(OK, LONG, 2);
+        assert_eq!(bench.wait().status, "done");
+        let seen: Vec<_> = bench.tasks().into_iter().map(|t| (t.title, t.status)).collect();
+        assert_eq!(seen[0], ("Handoff".to_string(), "pending".to_string()), "not part of this pipeline");
+        assert_eq!(seen[1], ("[CLI 1/2] Goal".to_string(), "done".to_string()));
+        assert_eq!(seen[2], ("[CLI 2/2] Goal".to_string(), "done".to_string()));
+    }
+
+    #[test]
+    fn a_task_that_cannot_be_saved_stops_the_run_before_the_cli_starts() {
+        let bench = Bench::new("run_unsaved");
+        bench.hub.clear_all().unwrap();
+        bench.launch(OK, LONG, 1);
+        let state = bench.wait();
+        assert_eq!(state.status, "failed");
+        assert!(state.error.unwrap().contains("Không lưu được task"));
+        assert!(!state.logs.iter().any(|l| l.contains("work finished")));
+    }
+
+    #[test]
+    fn clis_are_found_in_folders_with_any_letters() {
+        let dir = TempDir::new("find_cli");
+        let (plain, accented) = (dir.join("plain"), dir.join("Đồ án thử"));
+        for (folder, file) in [(&plain, "claude"), (&accented, "claude"), (&accented, "claude.cmd")] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join(file), "").unwrap();
+        }
+        let find = |id: &str| find_in_folders(id, [PathBuf::from("."), plain.clone(), accented.clone()].into_iter());
+        let expected = if cfg!(windows) { accented.join("claude.cmd") } else { plain.join("claude") };
+        assert_eq!(find("claude"), Some(expected));
+        assert_eq!(find("gemini"), None);
     }
 
     #[test]

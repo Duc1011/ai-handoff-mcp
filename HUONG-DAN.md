@@ -1,23 +1,30 @@
-# Hướng dẫn sử dụng AI Handoff MCP (v4 — 100% Local)
+# Hướng dẫn sử dụng AI Handoff MCP
 
-**AI Handoff MCP** chạy hoàn toàn cục bộ trên máy bạn (`127.0.0.1`), không mở cổng ra Internet, xoay quanh **4 trụ cột gọn nhẹ và an toàn**:
+Server và lịch sử bàn giao nằm trên máy bạn (`127.0.0.1`). App và CLI của từng AI là dịch vụ bên ngoài: lời nhắn bàn giao và nội dung AI đọc sẽ được gửi tới nhà cung cấp của AI đó.
 
-1. **Local MCP** — Địa chỉ cố định `http://127.0.0.1:8123/mcp`, xác thực **Bearer Key duy nhất** (dán 1 lần dùng mãi).
-2. **CLI** — Chạy trực tiếp `claude`, `codex`, `gemini` CLI ngay trong ứng dụng kèm live output & nút **Dừng**.
-3. **Checkpoint** — AI lưu trạng thái ca làm việc (`save_checkpoint`) để AI tiếp theo nắm trọn bối cảnh chỉ bằng 1 lệnh (`get_handoff_context`).
-4. **Audit Log** — Theo dõi trực tiếp mọi tool MCP mà AI đã gọi (thời gian, trạng thái OK/Lỗi, `durationMs`, tham số).
+Ứng dụng xoay quanh **4 trụ cột**:
+
+1. **Local MCP** — Địa chỉ cố định `http://127.0.0.1:8123/mcp`, xác thực bằng Bearer Key (dán 1 lần dùng mãi).
+2. **CLI** — Chạy `claude`, `codex`, `gemini` CLI ngay trong ứng dụng, xem output trực tiếp & nút **Dừng**.
+3. **Checkpoint** — AI lưu trạng thái ca làm việc (`save_checkpoint`) để AI tiếp theo nắm bối cảnh bằng 1 lệnh (`get_handoff_context`).
+4. **Audit Log** — Theo dõi mọi tool MCP mà AI đã gọi (thời gian, trạng thái, `durationMs`, đường dẫn).
 
 ---
 
-## 1. Bước 1 bắt buộc: Chọn thư mục dự án
+## 1. Chọn thư mục dự án (bắt buộc)
 
-Khi mở **`AI-Handoff-MCP.exe`** lần đầu (hoặc chưa có dự án hoạt động), app hiển thị màn hình chào:
+Khi mở **`AI-Handoff-MCP.exe`** lần đầu, app hiển thị màn hình chào:
 
 - Bấm **`📁 Chọn thư mục dự án`**.
-- Local MCP **chỉ mở quyền đọc/ghi trong đúng thư mục bạn chọn**.
-- Các file/thư mục nhạy cảm (`.env`, `.ssh`, `.aws`, `.gnupg`, dữ liệu trình duyệt...) **luôn tự động bị khóa**.
-- Sau khi chọn dự án hợp lệ, Local MCP Server tự động khởi chạy tại `http://127.0.0.1:8123/mcp`.
-- Muốn chuyển sang dự án khác: bấm **`📁 Đổi dự án`** trên thanh trên cùng.
+- Các tool đọc / ghi file của Local MCP **chỉ truy cập được thư mục bạn chọn**.
+- File `.env`, dữ liệu của app và các thư mục nhạy cảm (`.ssh`, `.aws`, `.gnupg`, dữ liệu trình duyệt...) **luôn bị khóa**.
+- Sau khi chọn, app tự bật Local MCP Server. Thanh trên cùng hiện **MCP sẵn sàng** khi AI kết nối được. Nếu server không bật được, dự án vẫn được chọn và bạn bấm **`🔄 Thử lại`** sau khi xử lý lỗi.
+
+**Đổi dự án:** bấm **`📁 Đổi dự án`** rồi chọn trong danh sách gần đây hoặc chọn thư mục khác. AI mất quyền ở dự án cũ ngay lập tức. Danh sách gần đây chỉ để mở lại nhanh, không cấp quyền gì.
+
+**Cấp thêm thư mục** (ví dụ một thư viện dùng chung): **`⚙ Cài đặt` → `Bảo mật & Thư mục` → `+ Cấp thêm thư mục`**. Thanh trên cùng hiện số thư mục đang cấp thêm. Các quyền này tự bỏ khi bạn đổi dự án.
+
+**Lịch sử theo dự án:** task, checkpoint, ghi chú và tóm tắt được tách riêng cho từng dự án. AI chỉ đưa một ghi chú ra dùng chung cho mọi dự án khi bạn yêu cầu.
 
 ---
 
@@ -28,7 +35,7 @@ Mở **`⚙ Cài đặt` → tab `Local MCP`** để xem và sao chép:
 - **URL cố định:** `http://127.0.0.1:8123/mcp`
 - **Bearer Key:** xem/ẩn, sao chép, hoặc nhấn **Đổi Bearer Key** nếu nghi ngờ lộ khóa.
 
-> **Bảo mật xác thực:** Server chỉ chấp nhận header `Authorization: Bearer <MCP_API_KEY>`.
+> **Bảo mật xác thực:** Server chỉ chấp nhận header `Authorization: Bearer <MCP_API_KEY>` và chỉ nghe trên máy bạn. Cấu hình host khác hoặc tắt xác thực sẽ bị từ chối.
 
 ### Claude Desktop (`claude_desktop_config.json`) / Cursor (`.cursor/mcp.json`) / Antigravity (`mcp_config.json`)
 
@@ -79,6 +86,8 @@ Mở **`⚙ Cài đặt` → tab `Local MCP`** để xem và sao chép:
 }
 ```
 
+Server `stdio` dùng chung lịch sử với app và theo đúng dự án đang mở trong app, không cần khởi động lại khi bạn đổi dự án hoặc đổi quyền.
+
 ---
 
 ## 3. Quy trình làm việc hàng ngày (Checkpoint + Đổi AI tự do)
@@ -88,18 +97,29 @@ Mở **`⚙ Cài đặt` → tab `Local MCP`** để xem và sao chép:
 - Bấm **`🔄 Quét lại`** bất cứ lúc nào sau khi sửa code.
 - **Lưu Checkpoint trước khi đổi AI:** chỉ cần nhắn AI đang làm:
   > **“Lưu checkpoint lại”**
-  AI sẽ gọi tool MCP `save_checkpoint` để lưu tóm tắt, các quyết định, vấn đề đang mở và bước tiếp theo (hiển thị ngay trong app và đầu file `data/HANDOFF.md`).
+  AI sẽ gọi tool MCP `save_checkpoint` để lưu tóm tắt, các quyết định, vấn đề đang mở và bước tiếp theo (hiển thị ngay trong app và trong file `data/HANDOFF.md`).
 
 ### Phần 2 — Chọn AI tiếp theo & Giao yêu cầu cụ thể
 1. Chọn tự do 1 trong 3 thẻ AI: **`Claude`**, **`ChatGPT / Codex`**, hoặc **`Gemini`** (hiển thị trạng thái `App` và `CLI`).
 2. Nhập yêu cầu cụ thể vào ô **“Bạn muốn AI này làm gì?”** hoặc bấm gợi ý nhanh:
-   - **`🔍 Check lỗi & Review ca trước`**
+   - **`🔍 Review dự án`**
    - **`▶ Làm tiếp phần còn lại`**
    - **`✨ Tối ưu lại`**
-3. Tùy chọn: **`🖼 Đính kèm ảnh`**, chọn kênh:
+3. Tùy chọn: **`🖼 Đính kèm ảnh`**. Ảnh cần nằm trong dự án hoặc thư mục đã cấp thêm quyền. App báo ngay ảnh nào AI không đọc được và không tự mở quyền cho thư mục chứa ảnh.
+4. Chọn kênh:
    - **`App → CLI`**: ưu tiên mở app Desktop + chép sẵn lời nhắn gọi Checkpoint (`Ctrl+V + Enter`); nếu chưa cài hoặc lỗi sẽ tự nhảy sang CLI.
    - **`Chạy thẳng CLI`**: chạy ngầm trực tiếp CLI trong app kèm live output & nút **Dừng**.
-4. Bấm **`Chuyển sang <AI đã chọn> →`**.
+5. Bấm **`Chuyển sang <AI đã chọn> →`**.
+
+Mỗi lần chuyển tạo **một task**. Trạng thái hiện ở **Bàn giao gần đây**:
+
+| Trạng thái | Ý nghĩa |
+| --- | --- |
+| Chờ nhận | Đã mở app của AI, AI chưa nhận hoặc chưa báo xong qua MCP |
+| Đang làm | CLI đang chạy, hoặc AI đã nhận task |
+| Xong | CLI kết thúc tốt, hoặc AI gọi `complete_task` |
+| Lỗi | CLI lỗi, quá thời gian, hoặc không mở được App lẫn CLI (rê chuột để xem lý do) |
+| Đã dừng | Bạn bấm **Dừng** hoặc thoát app khi CLI đang chạy |
 
 ---
 
@@ -107,18 +127,23 @@ Mở **`⚙ Cài đặt` → tab `Local MCP`** để xem và sao chép:
 
 Bấm **`📜 Audit Log`** ngay trên thanh trên cùng để mở ngăn kéo riêng:
 
-- **Tab `Audit Log`:** lọc theo tên tool hoặc trạng thái (`OK` / `Lỗi`), xem thời gian, `durationMs`, lỗi chi tiết và mở rộng tham số đầu vào.
+- **Tab `Audit Log`:** lọc theo tên tool hoặc trạng thái (`OK` / `Lỗi`), xem thời gian, `durationMs`, lỗi và tham số. Mặc định, nội dung lệnh, đoạn mã và tóm tắt được thay bằng số ký tự. Muốn lưu đầy đủ, bật **Lưu nội dung chi tiết** trong `⚙ Cài đặt` → `Bảo mật & Thư mục`.
 - **Tab `Server Log`:** xem log trực tiếp của Local MCP Server kèm tự cuộn & nút sao chép.
+- **Xóa lịch sử:** chọn chỉ xóa dự án đang mở, hoặc xóa tất cả dự án kèm log và các bản sao lưu tự động.
 
 ---
 
 ## 5. Cài đặt & Bảo mật (`⚙ Cài đặt`)
 
-- **Khởi động cùng Windows (chạy ngầm):** đăng ký `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AIHandoffMCP` với tham số `--minimized` để chạy gọn dưới khay hệ thống.
+- **Khởi động cùng Windows (chạy ngầm):** tắt cho tới khi bạn bật. Khi bật, app đăng ký `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AIHandoffMCP` với tham số `--minimized`. Nếu bạn dời thư mục app, hãy bật lại ở chỗ mới.
 - **Tự bật Local MCP khi mở app:** tự khởi chạy server ngay khi đã có thư mục dự án hợp lệ.
-- **Tab `Local MCP`:** bật/dừng/khởi động lại server, đổi Bearer Key, sao chép JSON dán 1 lần.
-- **Tab `Bảo mật & Thư mục`:** thanh **Lưu cấu hình** dính cố định ở trên cùng, quản lý `MCP_DENY_PATHS` (`.env` luôn khóa cứng), bật/tắt `MCP_ENABLE_SHELL`, chỉnh `PORT`, `MCP_COMMAND_TIMEOUT`, `MCP_MAX_OUTPUT`.
+- **Tab `Local MCP`:** bật/dừng/khởi động lại server, mở Dashboard, đổi Bearer Key, sao chép JSON dán 1 lần.
+- **Tab `Bảo mật & Thư mục`:**
+  - Thư mục cấp thêm quyền, quyền Shell và mức chi tiết của Audit Log có hiệu lực ngay.
+  - Đường dẫn bị khóa, `PORT`, `MCP_COMMAND_TIMEOUT` và `MCP_MAX_OUTPUT` có hiệu lực sau khi bấm **Lưu cấu hình**. Riêng cổng mới cần khởi động lại Local MCP.
 - **Tab `Pipeline CLI`:** chạy tự động nhiều bước (`claude`, `codex`, `gemini`) với các mẫu có sẵn, giới hạn bước, timeout, chế độ tự duyệt lệnh và nút **Dừng**.
+
+> **Trước khi bật Shell (`MCP_ENABLE_SHELL`):** lệnh do AI chạy có toàn bộ quyền của tài khoản Windows của bạn. Giới hạn thư mục dự án và danh sách đường dẫn bị khóa chỉ áp dụng cho các tool đọc / ghi file, không áp dụng cho lệnh Shell. Chỉ bật khi bạn tin tưởng nội dung AI đang xử lý, và tắt lại khi không cần. Nếu một lệnh cần thêm biến môi trường, ghi tên biến vào `MCP_SHELL_ENV_ALLOW` trong `.env`.
 
 ---
 
@@ -130,6 +155,9 @@ node C:\ai-handoff-mcp\src\launcher.mjs
 
 # Mở lại wizard cấu hình
 node C:\ai-handoff-mcp\src\launcher.mjs --setup
+
+# Thiết lập không cần hỏi, cho một dự án cụ thể
+node C:\ai-handoff-mcp\src\launcher.mjs --setup-only --yes --project "D:\du-an-cua-toi"
 
 # Chỉ xem hướng dẫn tùy chọn
 node C:\ai-handoff-mcp\src\launcher.mjs --help
@@ -148,10 +176,21 @@ Sau khi đăng nhập xong trong trình duyệt, quay lại app và bấm **`�
 
 ## 7. Local Dashboard (tùy chọn)
 
-Khi Local MCP Server đang chạy, bạn có thể mở thêm bảng Kanban tại:
+Khi Local MCP Server đang chạy, bấm **`⚙ Cài đặt` → `Local MCP` → `Mở Dashboard`** để xem bảng Kanban của từng dự án. App đăng nhập giúp bạn bằng vé dùng một lần.
 
-```
-http://127.0.0.1:8123/dashboard
-```
+Bạn cũng có thể mở `http://127.0.0.1:8123/dashboard` rồi nhập Bearer Key. Phiên đăng nhập chỉ tồn tại trong tab đó. Dashboard từ chối mọi kết nối không đến trực tiếp từ máy bạn.
 
-Dashboard và `/api/dashboard` chỉ chấp nhận kết nối trực tiếp từ loopback máy bạn (`127.0.0.1` / `::1`) và tự từ chối `403` nếu có header forwarding.
+---
+
+## 8. Xử lý sự cố
+
+| Tình huống | Cách xử lý |
+| --- | --- |
+| **“Cổng 8123 đang bận”** | Thông báo ghi tên và PID của chương trình đang dùng cổng. App chỉ tự tắt server cũ của chính bản cài này. Với chương trình khác (kể cả server của v1.0.0 còn sót), bạn tự tắt trong Task Manager hoặc đổi cổng, rồi bấm **Thử lại**. |
+| **“Không đọc được lịch sử bàn giao”** | File `data\hub.json` bị mất hoặc hỏng. App đã dừng ghi để không làm mất dữ liệu. Bấm **Khôi phục bản tốt gần nhất**. File hỏng được giữ lại với tên `hub.damaged-….json`. |
+| **AI báo `PROJECT_NOT_OPEN`** | AI đang hỏi về một dự án khác. Mở dự án đó trong app trước. |
+| **AI báo `TASK_UNASSIGNED`** | Task có từ v1.0.0 và chưa rõ thuộc dự án nào. Bấm **Xem và gán** trong app. |
+| **AI báo “Shell commands are disabled”** | Quyền Shell đang tắt. Xem lưu ý ở mục 5 trước khi bật. |
+| **App hoặc CLI vừa cài chưa hiện** | Bấm **`🔄 Quét lại App & CLI`** trong `⚙ Cài đặt`. |
+
+Nâng cấp từ v1.0.0: xem [README](./README.md#nâng-cấp-từ-v100).

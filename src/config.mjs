@@ -16,12 +16,21 @@ function expandHome(input) {
   return trimmed;
 }
 
-function splitPathList(raw) {
+/**
+ * Folder lists are separated by `,` or `;`. Those characters are legal in folder names ("C,C++,C#"),
+ * so a list that contains such a name is written with `|`, which Windows never allows in a name.
+ */
+export function splitPathList(raw) {
   if (!raw || typeof raw !== 'string') return [];
   return raw
-    .split(/[,;]/)
+    .split(raw.includes('|') ? '|' : /[,;]/)
     .map((entry) => entry.trim())
     .filter(Boolean);
+}
+
+export function joinPathList(paths) {
+  if (!paths.some((p) => /[,;]/.test(p))) return paths.join(',');
+  return paths.length === 1 ? `${paths[0]}|` : paths.join('|');
 }
 
 function parseBool(value, fallback) {
@@ -158,6 +167,18 @@ function parseCliArgs(argv) {
   return cli;
 }
 
+const LOOPBACK_HOSTS = /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/i;
+/** Placeholder from .env.example; a server using it would accept a key anyone can read on GitHub. */
+const SAMPLE_API_KEY = 'CHANGE_ME_GENERATE_32_BYTE_KEY';
+
+export function isLoopbackHost(host) {
+  return LOOPBACK_HOSTS.test(String(host ?? '').trim());
+}
+
+function configError(message) {
+  return Object.assign(new Error(message), { code: 'INVALID_CONFIG' });
+}
+
 export function loadConfig(argv = process.argv.slice(2)) {
   const rootDir = DEFAULT_ROOT_DIR;
   const cli = parseCliArgs(argv);
@@ -167,66 +188,71 @@ export function loadConfig(argv = process.argv.slice(2)) {
     : path.join(rootDir, '.env');
 
   const dotEnv = parseEnvFile(envFile);
-  const getEnv = (key) => {
-    if (process.env[key] !== undefined) return process.env[key];
-    if (dotEnv[key] !== undefined) return dotEnv[key];
-    return undefined;
-  };
+  const getEnv = (key) => process.env[key] ?? dotEnv[key];
 
-  const rawTransport = (cli.transport ?? getEnv('MCP_TRANSPORT') ?? 'http').trim().toLowerCase();
-  if (rawTransport !== 'http' && rawTransport !== 'stdio') {
-    throw new Error(`Invalid transport "${rawTransport}". Expected "http" or "stdio".`);
+  const transport = (cli.transport ?? getEnv('MCP_TRANSPORT') ?? 'http').trim().toLowerCase();
+  if (transport !== 'http' && transport !== 'stdio') {
+    throw configError(`Invalid transport "${transport}". Expected "http" or "stdio".`);
   }
-  const transport = rawTransport;
 
   const rawPort = cli.port ?? getEnv('MCP_PORT') ?? getEnv('PORT');
   const parsedPort = parsePositiveInt(rawPort, 8123, { allowZero: true });
   const port = parsedPort <= 65535 ? parsedPort : 8123;
 
-  const host = (cli.host ?? getEnv('MCP_HOST') ?? '127.0.0.1').trim() || '127.0.0.1';
+  const host = (cli.host ?? getEnv('MCP_HOST') ?? '').trim() || '127.0.0.1';
+  const apiKey = String(getEnv('MCP_API_KEY') ?? '').trim();
+  if (transport === 'http') {
+    // This server is for programs on this computer only, and always behind a private key.
+    if (!isLoopbackHost(host)) {
+      throw configError(`MCP_HOST must be 127.0.0.1, ::1 or localhost, not "${host}". This server never listens on the network.`);
+    }
+    if (cli.noAuth || parseBool(getEnv('MCP_NO_AUTH'), false)) {
+      throw configError('Running the HTTP server without a key is not supported. Remove --no-auth / MCP_NO_AUTH.');
+    }
+    if (!apiKey || apiKey === SAMPLE_API_KEY) {
+      throw configError('MCP_API_KEY is missing or still the sample value. Run setup.ps1 or start the desktop app to create one.');
+    }
+  }
 
-  const noAuth = cli.noAuth === true ? true : parseBool(getEnv('MCP_NO_AUTH'), false);
-  const apiKey = noAuth ? '' : String(getEnv('MCP_API_KEY') ?? '').trim();
-
-  const rawAllowedRoots = splitPathList(getEnv('MCP_ALLOWED_ROOTS'));
-  const allowedRoots = rawAllowedRoots.length > 0
-    ? dedupePaths(rawAllowedRoots.map((entry) => path.resolve(expandHome(entry))))
-    : [path.resolve(os.homedir())];
-
-  const rawDeniedPaths = splitPathList(getEnv('MCP_DENY_PATHS'));
-  const deniedPaths = dedupePaths([
-    ...rawDeniedPaths.map((entry) => path.resolve(expandHome(entry))),
-    envFile,
+  // Folder access: the open project plus folders the user granted on purpose (MCP_EXTRA_ROOTS).
+  // MCP_ALLOWED_ROOTS alone still works for set-ups without an open project. When a project is
+  // open it is not a grant, because v1.0.0 kept every earlier project in that list.
+  const paths = (key) => dedupePaths(splitPathList(getEnv(key)).map(expandHome));
+  const activeProject = dedupePaths([expandHome(String(getEnv('MCP_ACTIVE_PROJECT') ?? ''))].filter(Boolean))[0] ?? '';
+  const allowedRoots = dedupePaths([
+    ...(activeProject ? [activeProject] : paths('MCP_ALLOWED_ROOTS')),
+    ...paths('MCP_EXTRA_ROOTS'),
   ]);
 
-  const shellEnabled = cli.shellEnabled !== undefined
-    ? cli.shellEnabled
-    : parseBool(getEnv('MCP_ENABLE_SHELL'), true);
-
-  const commandTimeout = parsePositiveInt(getEnv('MCP_COMMAND_TIMEOUT'), 30000);
-  const maxOutput = parsePositiveInt(getEnv('MCP_MAX_OUTPUT'), 1048576);
-
-  const rawDataDir = getEnv('MCP_DATA_DIR');
-  const dataDir = rawDataDir && rawDataDir.trim()
-    ? path.resolve(rootDir, expandHome(rawDataDir))
-    : path.join(rootDir, 'data');
-
-  const activeProject = String(getEnv('MCP_ACTIVE_PROJECT') ?? '').trim();
+  const rawDataDir = String(getEnv('MCP_DATA_DIR') ?? '').trim();
+  const dataDir = rawDataDir ? path.resolve(rootDir, expandHome(rawDataDir)) : path.join(rootDir, 'data');
 
   return {
     transport,
     port,
     host,
     apiKey,
-    noAuth,
+    activeProject,
     allowedRoots,
-    deniedPaths,
-    shellEnabled,
-    commandTimeout,
-    maxOutput,
+    deniedPaths: dedupePaths([...paths('MCP_DENY_PATHS'), envFile]),
+    shellEnabled: cli.shellEnabled ?? parseBool(getEnv('MCP_ENABLE_SHELL'), false),
+    shellEnvAllow: String(getEnv('MCP_SHELL_ENV_ALLOW') ?? '').split(/[,;\s]+/).filter(Boolean),
+    commandTimeout: parsePositiveInt(getEnv('MCP_COMMAND_TIMEOUT'), 30000),
+    maxOutput: parsePositiveInt(getEnv('MCP_MAX_OUTPUT'), 1048576),
+    auditDetail: parseBool(getEnv('MCP_AUDIT_DETAIL'), false),
     dataDir,
     envFile,
     rootDir,
-    activeProject,
   };
+}
+
+/** The server does not start until there is a folder it may work in. */
+export function assertUsableProject({ activeProject, allowedRoots }) {
+  const isDirectory = (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  if (activeProject && !isDirectory(activeProject)) {
+    throw configError(`The project folder does not exist: ${activeProject}. Choose a project in the desktop app or fix MCP_ACTIVE_PROJECT.`);
+  }
+  if (!allowedRoots.some(isDirectory)) {
+    throw configError('No project folder is set. Choose one in the desktop app, run setup.ps1, or set MCP_ACTIVE_PROJECT in .env.');
+  }
 }

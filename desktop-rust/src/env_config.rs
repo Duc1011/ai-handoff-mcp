@@ -1,3 +1,5 @@
+use crate::project::{clean_project_dir, project_key, same_project};
+use crate::storage::{atomic_write, read_text};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -8,6 +10,11 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_SERVER_PORT: u16 = 8123;
 pub const DEFAULT_COMMAND_TIMEOUT: u64 = 30_000;
 pub const DEFAULT_MAX_OUTPUT: u64 = 1_048_576;
+/// 2 = v1.0.1: only the open project and MCP_EXTRA_ROOTS grant access, the shell starts off.
+const CONFIG_VERSION: u32 = 2;
+const MAX_RECENT_PROJECTS: usize = 8;
+/// Placeholder in .env.example. The server refuses it, because anyone can read it on GitHub.
+const SAMPLE_API_KEY: &str = "CHANGE_ME_GENERATE_32_BYTE_KEY";
 
 const FORWARDING_HEADERS: [&str; 4] = [
     "x-forwarded-for",
@@ -16,21 +23,25 @@ const FORWARDING_HEADERS: [&str; 4] = [
     "forwarded",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct EnvConfig {
     pub port: u16,
     pub active_project: Option<String>,
-    pub allowed_roots: Vec<String>,
+    /// Folders the user granted on purpose, on top of the open project.
+    pub extra_roots: Vec<String>,
+    /// Projects opened before. A convenience list only: it grants nothing.
+    pub recent_projects: Vec<String>,
     pub denied_paths: Vec<String>,
     pub shell_enabled: bool,
+    pub audit_detail: bool,
     pub command_timeout: u64,
     pub max_output: u64,
     pub api_key: String,
     pub data_dir_env: String,
     pub fallback_order: Vec<String>,
     pub autostart_server: bool,
-    pub autostart_initialized: bool,
+    /// Settings this app does not manage, written back unchanged.
+    pub other: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,13 +50,36 @@ pub struct PublicConfig {
     pub port: u16,
     pub active_project: Option<String>,
     pub allowed_roots: Vec<String>,
+    pub extra_roots: Vec<String>,
+    pub recent_projects: Vec<String>,
     pub denied_paths: Vec<String>,
     pub shell_enabled: bool,
+    pub audit_detail: bool,
     pub command_timeout: u64,
     pub max_output: u64,
     pub api_key: String,
     pub fallback_order: Vec<String>,
     pub autostart_server: bool,
+}
+
+/// What changed when settings from v1.0.0 were upgraded, shown once in the app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeNotice {
+    /// Folders the AI could reach until now, besides the open project.
+    pub removed_roots: Vec<String>,
+    pub shell_disabled: bool,
+    /// v1.0.0 registered itself to start with Windows without asking.
+    pub starts_with_windows: bool,
+    /// hub.json that only the v1.0.0 desktop app used because MCP_DATA_DIR pointed elsewhere.
+    #[serde(default)]
+    pub separate_history: Option<String>,
+}
+
+impl UpgradeNotice {
+    pub fn has_news(&self) -> bool {
+        !self.removed_roots.is_empty() || self.shell_disabled || self.starts_with_windows || self.separate_history.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,13 +90,38 @@ pub struct DetectedSensitive {
 }
 
 impl EnvConfig {
+    pub fn has_private_key(&self) -> bool {
+        !matches!(self.api_key.trim(), "" | SAMPLE_API_KEY)
+    }
+
+    /// The one rule for folder access, same as in src/config.mjs: the open project plus the
+    /// folders granted on purpose. Opening another project therefore drops the previous one.
+    pub fn allowed_roots(&self) -> Vec<String> {
+        unique_paths(self.active_project.iter().chain(&self.extra_roots).cloned().collect())
+    }
+
+    /// Open a project. Extra folders were granted for the previous one, so they do not carry over.
+    pub fn open_project(&mut self, dir: &str) -> Vec<String> {
+        let is_new = !self.active_project.as_deref().is_some_and(|p| same_project(p, dir));
+        let dropped = if is_new { std::mem::take(&mut self.extra_roots) } else { Vec::new() };
+        self.active_project = Some(dir.to_string());
+        let mut recent = vec![dir.to_string()];
+        recent.append(&mut self.recent_projects);
+        self.recent_projects = unique_paths(recent);
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+        dropped
+    }
+
     pub fn to_public(&self) -> PublicConfig {
         PublicConfig {
             port: self.port,
             active_project: self.active_project.clone(),
-            allowed_roots: self.allowed_roots.clone(),
+            allowed_roots: self.allowed_roots(),
+            extra_roots: self.extra_roots.clone(),
+            recent_projects: self.recent_projects.clone(),
             denied_paths: self.denied_paths.clone(),
             shell_enabled: self.shell_enabled,
+            audit_detail: self.audit_detail,
             command_timeout: self.command_timeout,
             max_output: self.max_output,
             api_key: self.api_key.clone(),
@@ -118,131 +177,35 @@ pub fn strip_quotes(str_val: &str) -> String {
     s.to_string()
 }
 
-pub fn normalize_key(p: &str) -> String {
-    let trimmed = p.trim();
-    let mut s = if cfg!(windows) {
-        trimmed.replace('/', "\\")
-    } else {
-        trimmed.to_string()
-    };
-
-    // Strip Windows extended-length prefix if present
-    if cfg!(windows) {
-        if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            s = stripped.to_string();
-        }
-    }
-
-    // Trim trailing separators except root paths like "C:\" or "/"
-    while s.len() > 1 && (s.ends_with('\\') || s.ends_with('/')) {
-        if cfg!(windows) && s.len() == 3 && s.as_bytes()[1] == b':' {
-            break;
-        }
-        s.pop();
-    }
-
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s
-    }
-}
-
-pub fn clean_path_str(p: &str) -> String {
-    let s = strip_quotes(p);
-    if s.is_empty() {
-        return String::new();
-    }
-    let mut out = if cfg!(windows) {
-        s.replace('/', "\\")
-    } else {
-        s
-    };
-    if cfg!(windows) {
-        if let Some(stripped) = out.strip_prefix(r"\\?\") {
-            out = stripped.to_string();
-        }
-    }
-    while out.len() > 1 && (out.ends_with('\\') || out.ends_with('/')) {
-        if cfg!(windows) && out.len() == 3 && out.as_bytes()[1] == b':' {
-            break;
-        }
-        out.pop();
-    }
-    out
-}
-
+/// The folder's real location (links resolved), written the way settings and history store it.
 pub fn canonical_clean_dir(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    clean_path_str(&resolved.to_string_lossy())
-}
-
-/// Returns true if `candidate` equals or is located inside any entry in `denied_paths`.
-pub fn is_path_denied(candidate: &Path, denied_paths: &[String]) -> bool {
-    let cand_raw = normalize_key(&candidate.to_string_lossy());
-    let cand_canon = normalize_key(&canonical_clean_dir(candidate));
-    let sep = if cfg!(windows) { '\\' } else { '/' };
-
-    let matches_denied = |cand_key: &str, deny_key: &str| -> bool {
-        if cand_key.is_empty() || deny_key.is_empty() {
-            return false;
-        }
-        if cand_key == deny_key {
-            return true;
-        }
-        let prefix = if deny_key.ends_with(sep) {
-            deny_key.to_string()
-        } else {
-            format!("{}{}", deny_key, sep)
-        };
-        cand_key.starts_with(&prefix)
-    };
-
-    for entry in denied_paths {
-        let deny_raw = normalize_key(entry);
-        let deny_path = Path::new(entry);
-        let deny_canon = if deny_path.exists() {
-            normalize_key(&canonical_clean_dir(deny_path))
-        } else {
-            String::new()
-        };
-
-        if matches_denied(&cand_raw, &deny_raw)
-            || matches_denied(&cand_canon, &deny_raw)
-            || matches_denied(&cand_raw, &deny_canon)
-            || matches_denied(&cand_canon, &deny_canon)
-        {
-            return true;
-        }
-    }
-    false
+    clean_project_dir(&resolved.to_string_lossy())
 }
 
 pub fn unique_paths(list: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut result = Vec::new();
-    for raw in list {
-        let cleaned = clean_path_str(&raw);
-        if cleaned.is_empty() {
-            continue;
-        }
-        let key = normalize_key(&cleaned);
-        if seen.insert(key) {
-            result.push(cleaned);
-        }
-    }
-    result
+    let cleaned = list.iter().map(|raw| clean_project_dir(raw));
+    cleaned.filter(|path| !path.is_empty() && seen.insert(project_key(path))).collect()
 }
 
+/// Folder lists are separated by `,` or `;`. Those characters are legal in folder names
+/// ("C,C++,C#"), so a list with such a name is written with `|`, which Windows never allows.
 pub fn split_path_list(value: &str) -> Vec<String> {
-    if value.trim().is_empty() {
-        return Vec::new();
+    let separators: &[char] = if value.contains('|') { &['|'] } else { &[';', ','] };
+    value.split(separators).map(strip_quotes).filter(|s| !s.is_empty()).collect()
+}
+
+fn join_path_list(paths: &[String]) -> String {
+    if !paths.iter().any(|p| p.contains([',', ';'])) {
+        return paths.join(",");
     }
-    value
-        .split(|c| c == ';' || c == ',')
-        .map(strip_quotes)
-        .filter(|s| !s.is_empty())
-        .collect()
+    let joined = paths.join("|");
+    if paths.len() == 1 {
+        joined + "|"
+    } else {
+        joined
+    }
 }
 
 /// Parse `.env` content verbatim without unescaping Windows backslashes inside quotes,
@@ -296,14 +259,11 @@ pub fn parse_env_content(raw: &str) -> BTreeMap<String, String> {
     result
 }
 
-pub fn parse_env_file(path: &Path) -> BTreeMap<String, String> {
-    if !path.exists() {
-        return BTreeMap::new();
-    }
-    match fs::read_to_string(path) {
-        Ok(raw) => parse_env_content(&raw),
-        Err(_) => BTreeMap::new(),
-    }
+/// Empty when the file does not exist. A file that cannot be read is an error: treating it as empty
+/// would replace the user's settings and key with defaults on the next save.
+fn parse_env_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let raw = read_text(path).map_err(|e| format!("Không thể đọc {}: {}", path.display(), e))?;
+    Ok(raw.map(|text| parse_env_content(&text)).unwrap_or_default())
 }
 
 /// Format an `.env` value safely while preserving Windows backslashes verbatim.
@@ -355,40 +315,24 @@ pub fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+const MANAGED_KEYS: [&str; 20] = [
+    "MCP_TRANSPORT", "PORT", "MCP_PORT", "MCP_HOST", "MCP_API_KEY", "MCP_NO_AUTH", "MCP_ACTIVE_PROJECT",
+    "MCP_EXTRA_ROOTS", "MCP_ALLOWED_ROOTS", "MCP_RECENT_PROJECTS", "MCP_DENY_PATHS", "MCP_ENABLE_SHELL",
+    "MCP_COMMAND_TIMEOUT", "MCP_MAX_OUTPUT", "MCP_AUDIT_DETAIL", "MCP_FALLBACK_ORDER", "MCP_AUTOSTART_SERVER",
+    "MCP_AUTOSTART_INITIALIZED", "MCP_DATA_DIR", "MCP_CONFIG_VERSION",
+];
+
 pub fn serialize_env_config(env_file: &Path, cfg: &EnvConfig) -> String {
-    let env_file_str = env_file.to_string_lossy().to_string();
-    let mut deny_input = Vec::with_capacity(cfg.denied_paths.len() + 1);
-    deny_input.push(env_file_str);
-    deny_input.extend(cfg.denied_paths.iter().cloned());
-    let deny_list = unique_paths(deny_input);
-    let allowed_list = unique_paths(cfg.allowed_roots.clone());
-
-    let active_project = cfg
-        .active_project
-        .as_deref()
-        .map(clean_path_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-
-    let api_key = if cfg.api_key.trim().is_empty() {
-        generate_key()
-    } else {
-        cfg.api_key.trim().to_string()
-    };
-
-    let timeout = if cfg.command_timeout > 0 {
-        cfg.command_timeout
-    } else {
-        DEFAULT_COMMAND_TIMEOUT
-    };
-    let max_output = if cfg.max_output > 0 {
-        cfg.max_output
-    } else {
-        DEFAULT_MAX_OUTPUT
-    };
+    let mut deny_list = vec![env_file.to_string_lossy().to_string()];
+    deny_list.extend(cfg.denied_paths.iter().cloned());
+    let deny_list = unique_paths(deny_list);
+    let active_project = cfg.active_project.as_deref().map(clean_project_dir).unwrap_or_default();
+    let api_key = if cfg.has_private_key() { cfg.api_key.trim().to_string() } else { generate_key() };
+    let or_default = |value: u64, default: u64| if value > 0 { value } else { default };
+    let list = |paths: &[String]| format_env_value(&join_path_list(paths));
 
     let mut lines = vec![
-        "# AI Handoff MCP — File cấu hình (100% Local-Only, quản lý bởi Rust Native Desktop App)".to_string(),
+        "# AI Handoff MCP — File cấu hình (quản lý bởi ứng dụng desktop)".to_string(),
         "# Cảnh báo: KHÔNG chia sẻ file này hoặc đưa lên Git công khai.".to_string(),
         String::new(),
         "MCP_TRANSPORT=http".to_string(),
@@ -397,37 +341,44 @@ pub fn serialize_env_config(env_file: &Path, cfg: &EnvConfig) -> String {
         String::new(),
         "# Khóa xác thực Bearer (giữ bí mật)".to_string(),
         format!("MCP_API_KEY={}", format_env_value(&api_key)),
-        "MCP_NO_AUTH=false".to_string(),
         String::new(),
-        "# Dự án & Sandbox thư mục (phân tách bằng dấu phẩy)".to_string(),
+        "# Dự án đang mở và các thư mục cấp thêm quyền. AI chỉ đọc / sửa file trong các thư mục này.".to_string(),
         format!("MCP_ACTIVE_PROJECT={}", format_env_value(&active_project)),
-        format!("MCP_ALLOWED_ROOTS={}", format_env_value(&allowed_list.join(","))),
-        format!("MCP_DENY_PATHS={}", format_env_value(&deny_list.join(","))),
+        format!("MCP_EXTRA_ROOTS={}", list(&cfg.extra_roots)),
+        "# Bản ghi lại quyền đang áp dụng cho phiên bản cũ. Muốn cấp thêm, sửa MCP_EXTRA_ROOTS.".to_string(),
+        format!("MCP_ALLOWED_ROOTS={}", list(&cfg.allowed_roots())),
+        format!("MCP_DENY_PATHS={}", list(&deny_list)),
+        "# Các dự án đã mở gần đây, chỉ để mở lại nhanh, không cấp quyền".to_string(),
+        format!("MCP_RECENT_PROJECTS={}", list(&cfg.recent_projects)),
         String::new(),
-        "# Thực thi lệnh shell".to_string(),
-        format!("MCP_ENABLE_SHELL={}", if cfg.shell_enabled { "true" } else { "false" }),
-        format!("MCP_COMMAND_TIMEOUT={}", timeout),
-        format!("MCP_MAX_OUTPUT={}", max_output),
+        "# Lệnh shell chạy với toàn bộ quyền của tài khoản Windows, không bị giới hạn trong thư mục dự án".to_string(),
+        format!("MCP_ENABLE_SHELL={}", cfg.shell_enabled),
+        format!("MCP_COMMAND_TIMEOUT={}", or_default(cfg.command_timeout, DEFAULT_COMMAND_TIMEOUT)),
+        format!("MCP_MAX_OUTPUT={}", or_default(cfg.max_output, DEFAULT_MAX_OUTPUT)),
+        String::new(),
+        "# true: Audit Log lưu cả nội dung tham số (lệnh, đoạn mã, tóm tắt)".to_string(),
+        format!("MCP_AUDIT_DETAIL={}", cfg.audit_detail),
         String::new(),
         "# Chuyển tiếp & Tự khởi động".to_string(),
         format!(
             "MCP_FALLBACK_ORDER={}",
             crate::router::parse_fallback_order(Some(&cfg.fallback_order.join(","))).join(",")
         ),
-        format!(
-            "MCP_AUTOSTART_SERVER={}",
-            if cfg.autostart_server { "true" } else { "false" }
-        ),
-        format!(
-            "MCP_AUTOSTART_INITIALIZED={}",
-            if cfg.autostart_initialized { "true" } else { "false" }
-        ),
+        format!("MCP_AUTOSTART_SERVER={}", cfg.autostart_server),
+        "# Giữ lại để v1.0.0 không tự đăng ký khởi động cùng Windows".to_string(),
+        "MCP_AUTOSTART_INITIALIZED=true".to_string(),
+        format!("MCP_CONFIG_VERSION={}", CONFIG_VERSION),
     ];
 
     if !cfg.data_dir_env.trim().is_empty() {
         lines.push(String::new());
         lines.push("# Thư mục dữ liệu".to_string());
         lines.push(format!("MCP_DATA_DIR={}", format_env_value(cfg.data_dir_env.trim())));
+    }
+    if !cfg.other.is_empty() {
+        lines.push(String::new());
+        lines.push("# Thiết lập khác".to_string());
+        lines.extend(cfg.other.iter().map(|(k, v)| format!("{}={}", k, format_env_value(v))));
     }
 
     lines.push(String::new());
@@ -439,10 +390,6 @@ pub fn write_env_config(
     cfg: &EnvConfig,
     create_backup: bool,
 ) -> Result<Option<String>, String> {
-    if let Some(parent) = env_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Không thể tạo thư mục .env: {}", e))?;
-    }
-
     let backup_path = if create_backup && env_file.exists() {
         let stamp = Utc::now().format("%Y-%m-%dT%H-%M-%S-%3fZ");
         let bp = format!("{}.backup.{}", env_file.to_string_lossy(), stamp);
@@ -451,70 +398,86 @@ pub fn write_env_config(
     } else {
         None
     };
-
-    let content = serialize_env_config(env_file, cfg);
-    fs::write(env_file, content).map_err(|e| format!("Không thể ghi file .env: {}", e))?;
+    // Running servers re-read .env when it changes, so they must never see a half-written file.
+    atomic_write(env_file, &serialize_env_config(env_file, cfg))?;
     Ok(backup_path)
 }
 
-pub fn read_config_from_env_file(env_file: &Path) -> EnvConfig {
-    let map = parse_env_file(env_file);
-    let port = map
-        .get("PORT")
-        .or_else(|| map.get("MCP_PORT"))
+pub fn read_config(env_file: &Path) -> Result<EnvConfig, String> {
+    Ok(config_from_map(env_file, parse_env_file(env_file)?))
+}
+
+fn config_from_map(env_file: &Path, map: BTreeMap<String, String>) -> EnvConfig {
+    let get = |key: &str| map.get(key).map(String::as_str);
+    let paths = |key: &str| unique_paths(get(key).map(split_path_list).unwrap_or_default());
+    let port = get("PORT")
+        .or_else(|| get("MCP_PORT"))
         .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|p| *p >= 1)
         .unwrap_or(DEFAULT_SERVER_PORT);
 
-    let active_project = map
-        .get("MCP_ACTIVE_PROJECT")
-        .map(|s| clean_path_str(s))
-        .filter(|s| !s.is_empty());
-
-    let allowed_raw = map
-        .get("MCP_ALLOWED_ROOTS")
-        .map(|s| split_path_list(s))
-        .unwrap_or_default();
-    let allowed_roots = unique_paths(allowed_raw);
-
-    let env_file_str = env_file.to_string_lossy().to_string();
-    let mut deny_raw = vec![env_file_str];
-    if let Some(d) = map.get("MCP_DENY_PATHS") {
-        deny_raw.extend(split_path_list(d));
-    }
-    let denied_paths = unique_paths(deny_raw);
+    let mut denied_paths = vec![env_file.to_string_lossy().to_string()];
+    denied_paths.extend(paths("MCP_DENY_PATHS"));
 
     EnvConfig {
         port,
-        active_project,
-        allowed_roots,
-        denied_paths,
-        shell_enabled: parse_bool(map.get("MCP_ENABLE_SHELL").map(String::as_str), true),
-        command_timeout: parse_u64(
-            map.get("MCP_COMMAND_TIMEOUT").map(String::as_str),
-            DEFAULT_COMMAND_TIMEOUT,
-        ),
-        max_output: parse_u64(
-            map.get("MCP_MAX_OUTPUT").map(String::as_str),
-            DEFAULT_MAX_OUTPUT,
-        ),
-        api_key: map
-            .get("MCP_API_KEY")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default(),
-        data_dir_env: map
-            .get("MCP_DATA_DIR")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default(),
-        fallback_order: crate::router::parse_fallback_order(
-            map.get("MCP_FALLBACK_ORDER").map(String::as_str),
-        ),
-        autostart_server: parse_bool(map.get("MCP_AUTOSTART_SERVER").map(String::as_str), true),
-        autostart_initialized: parse_bool(
-            map.get("MCP_AUTOSTART_INITIALIZED").map(String::as_str),
-            false,
-        ),
+        active_project: get("MCP_ACTIVE_PROJECT").map(clean_project_dir).filter(|s| !s.is_empty()),
+        extra_roots: paths("MCP_EXTRA_ROOTS"),
+        recent_projects: paths("MCP_RECENT_PROJECTS"),
+        denied_paths: unique_paths(denied_paths),
+        shell_enabled: parse_bool(get("MCP_ENABLE_SHELL"), false),
+        audit_detail: parse_bool(get("MCP_AUDIT_DETAIL"), false),
+        command_timeout: parse_u64(get("MCP_COMMAND_TIMEOUT"), DEFAULT_COMMAND_TIMEOUT),
+        max_output: parse_u64(get("MCP_MAX_OUTPUT"), DEFAULT_MAX_OUTPUT),
+        api_key: get("MCP_API_KEY").map(|s| s.trim().to_string()).unwrap_or_default(),
+        data_dir_env: get("MCP_DATA_DIR").map(|s| s.trim().to_string()).unwrap_or_default(),
+        fallback_order: crate::router::parse_fallback_order(get("MCP_FALLBACK_ORDER")),
+        autostart_server: parse_bool(get("MCP_AUTOSTART_SERVER"), true),
+        other: map
+            .iter()
+            .filter(|(k, _)| !MANAGED_KEYS.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
     }
+}
+
+/// Settings from v1.0.0 kept access to every project ever opened and had the shell on without
+/// asking. Reset both once, keep a backup, and report what changed so the user can undo it.
+pub fn upgrade_env_file(env_file: &Path) -> Result<Option<UpgradeNotice>, String> {
+    let map = parse_env_file(env_file)?;
+    let version = map.get("MCP_CONFIG_VERSION").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1);
+    if map.is_empty() || version >= CONFIG_VERSION {
+        return Ok(None);
+    }
+    let old_roots = unique_paths(map.get("MCP_ALLOWED_ROOTS").map(|s| split_path_list(s)).unwrap_or_default());
+    let shell_was_on = parse_bool(map.get("MCP_ENABLE_SHELL").map(String::as_str), true);
+
+    let mut cfg = config_from_map(env_file, map);
+    let active = cfg.active_project.clone().unwrap_or_default();
+    // A folder such as "C,C++,C#" was split into pieces by v1.0.0; only real folders are worth showing.
+    let is_folder = |r: &String| Path::new(r).is_absolute() && Path::new(r).is_dir();
+    let removed_roots: Vec<String> =
+        old_roots.into_iter().filter(|r| !same_project(r, &active) && is_folder(r)).collect();
+    let known = cfg.active_project.iter().chain(&removed_roots).chain(&cfg.recent_projects).cloned().collect();
+    cfg.recent_projects = unique_paths(known);
+    cfg.recent_projects.truncate(MAX_RECENT_PROJECTS);
+    cfg.shell_enabled = false;
+    write_env_config(env_file, &cfg, true)?;
+    Ok(Some(UpgradeNotice { removed_roots, shell_disabled: shell_was_on, ..UpgradeNotice::default() }))
+}
+
+/// Same rule as src/config.mjs, so the desktop app and every server use one data folder.
+pub fn resolve_data_dir(root_dir: &Path, data_dir_env: &str) -> PathBuf {
+    let raw = strip_quotes(data_dir_env);
+    if raw.is_empty() {
+        return root_dir.join("data");
+    }
+    let expanded = match raw.strip_prefix('~') {
+        Some("") => home_dir(),
+        Some(rest) if rest.starts_with(['/', '\\']) => home_dir().join(&rest[1..]),
+        _ => root_dir.join(&raw),
+    };
+    PathBuf::from(clean_project_dir(&expanded.to_string_lossy()))
 }
 
 pub fn detect_sensitive_paths(env_file: &Path) -> Vec<DetectedSensitive> {
@@ -526,8 +489,8 @@ pub fn detect_sensitive_paths(env_file: &Path) -> Vec<DetectedSensitive> {
         if check_exists && fs::symlink_metadata(&path).is_err() {
             return;
         }
-        let p_str = clean_path_str(&path.to_string_lossy());
-        let key = normalize_key(&p_str);
+        let p_str = clean_project_dir(&path.to_string_lossy());
+        let key = project_key(&p_str);
         if seen.insert(key) {
             out.push(DetectedSensitive {
                 path: p_str,
@@ -602,17 +565,10 @@ pub fn ensure_env_initialized(env_file: &Path) -> Result<(), String> {
 
     let cfg = EnvConfig {
         port: DEFAULT_SERVER_PORT,
-        active_project: None,
-        allowed_roots: Vec::new(),
         denied_paths: sensitive,
-        shell_enabled: true,
-        command_timeout: DEFAULT_COMMAND_TIMEOUT,
-        max_output: DEFAULT_MAX_OUTPUT,
         api_key: generate_key(),
-        data_dir_env: String::new(),
-        fallback_order: vec!["app".to_string(), "cli".to_string()],
         autostart_server: true,
-        autostart_initialized: false,
+        ..EnvConfig::default()
     };
     write_env_config(env_file, &cfg, false)?;
     Ok(())
@@ -621,133 +577,167 @@ pub fn ensure_env_initialized(env_file: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::testing::TempDir;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn reread(env_file: &Path, text: &str) -> EnvConfig {
+        config_from_map(env_file, parse_env_content(text))
+    }
 
     #[test]
-    fn env_roundtrip_preserves_windows_backslashes_and_active_project() {
+    fn env_roundtrip_preserves_windows_backslashes_and_every_setting() {
         let env_file = PathBuf::from(r"C:\Users\ADMIN\AppData\ai-handoff\.env");
         let cfg = EnvConfig {
             port: 8125,
             active_project: Some(r"D:\My Projects\App One".to_string()),
-            allowed_roots: vec![
-                r"C:\Users\ADMIN\Source".to_string(),
-                r"D:\My Projects\App One".to_string(),
-            ],
-            denied_paths: vec![r"C:\Users\ADMIN\.ssh".to_string()],
-            shell_enabled: false,
+            extra_roots: strings(&[r"C:\Users\ADMIN\Source"]),
+            recent_projects: strings(&[r"D:\My Projects\App One", r"D:\Old"]),
+            denied_paths: strings(&[r"C:\Users\ADMIN\.ssh"]),
+            shell_enabled: true,
+            audit_detail: true,
             command_timeout: 45_000,
             max_output: 2_097_152,
             api_key: "api_secret_key".to_string(),
             data_dir_env: r"C:\Users\ADMIN\data".to_string(),
-            fallback_order: vec!["cli".to_string(), "app".to_string()],
+            fallback_order: strings(&["cli", "app"]),
             autostart_server: false,
-            autostart_initialized: true,
+            other: BTreeMap::from([("MCP_SHELL_ENV_ALLOW".to_string(), "FOO,BAR".to_string())]),
         };
 
-        let serialized = serialize_env_config(&env_file, &cfg);
-        assert!(serialized.contains(r#"MCP_ACTIVE_PROJECT="D:\My Projects\App One""#));
-        assert!(serialized.contains(r#"MCP_ALLOWED_ROOTS="C:\Users\ADMIN\Source,D:\My Projects\App One""#));
+        let text = serialize_env_config(&env_file, &cfg);
+        assert!(text.contains(r#"MCP_ACTIVE_PROJECT="D:\My Projects\App One""#));
+        assert!(text.contains(r#"MCP_ALLOWED_ROOTS="D:\My Projects\App One,C:\Users\ADMIN\Source""#));
 
-        let parsed = parse_env_content(&serialized);
-        let roots = split_path_list(parsed.get("MCP_ALLOWED_ROOTS").unwrap());
-        assert_eq!(roots, vec![r"C:\Users\ADMIN\Source", r"D:\My Projects\App One"]);
-        assert_eq!(parsed.get("MCP_ACTIVE_PROJECT").unwrap(), r"D:\My Projects\App One");
-        assert_eq!(parsed.get("MCP_DATA_DIR").unwrap(), r"C:\Users\ADMIN\data");
-        assert_eq!(parsed.get("PORT").unwrap(), "8125");
-        assert_eq!(parsed.get("MCP_ENABLE_SHELL").unwrap(), "false");
-        assert_eq!(parsed.get("MCP_FALLBACK_ORDER").unwrap(), "cli,app");
-        assert_eq!(parsed.get("MCP_AUTOSTART_SERVER").unwrap(), "false");
-        assert_eq!(parsed.get("MCP_AUTOSTART_INITIALIZED").unwrap(), "true");
+        let back = reread(&env_file, &text);
+        assert_eq!(back.port, 8125);
+        assert_eq!(back.active_project, cfg.active_project);
+        assert_eq!(back.extra_roots, cfg.extra_roots);
+        assert_eq!(back.recent_projects, cfg.recent_projects);
+        assert_eq!(back.denied_paths, strings(&[r"C:\Users\ADMIN\AppData\ai-handoff\.env", r"C:\Users\ADMIN\.ssh"]));
+        assert!(back.shell_enabled && back.audit_detail && !back.autostart_server);
+        assert_eq!((back.command_timeout, back.max_output), (45_000, 2_097_152));
+        assert_eq!(back.api_key, "api_secret_key");
+        assert_eq!(back.data_dir_env, cfg.data_dir_env);
+        assert_eq!(back.fallback_order, strings(&["cli", "app"]));
+        assert_eq!(back.other, cfg.other);
+    }
+
+    #[test]
+    fn folder_names_with_commas_survive_the_env_file() {
+        let env_file = PathBuf::from(r"C:\app\.env");
+        let cfg = EnvConfig {
+            port: 8123,
+            active_project: Some(r"C:\Users\ADMIN\C,C++,C#".to_string()),
+            denied_paths: strings(&[r"C:\Users\ADMIN\C,C++,C#\secret"]),
+            ..EnvConfig::default()
+        };
+        let back = reread(&env_file, &serialize_env_config(&env_file, &cfg));
+        assert_eq!(back.active_project, cfg.active_project);
+        assert_eq!(back.allowed_roots(), strings(&[r"C:\Users\ADMIN\C,C++,C#"]));
+        assert_eq!(back.denied_paths, strings(&[r"C:\app\.env", r"C:\Users\ADMIN\C,C++,C#\secret"]));
+        // A single name of this kind must not be split either.
+        assert_eq!(split_path_list(&join_path_list(&cfg.denied_paths)), cfg.denied_paths);
+    }
+
+    #[test]
+    fn opening_another_project_drops_access_to_the_previous_one() {
+        let mut cfg = EnvConfig::default();
+        cfg.open_project(r"C:\A");
+        cfg.extra_roots = strings(&[r"D:\libs"]);
+        assert_eq!(cfg.allowed_roots(), strings(&[r"C:\A", r"D:\libs"]));
+
+        assert!(cfg.open_project("c:/a/").is_empty(), "reopening the same project keeps its extra folders");
+        assert_eq!(cfg.extra_roots.len(), 1);
+
+        assert_eq!(cfg.open_project(r"C:\B"), strings(&[r"D:\libs"]));
+        assert_eq!(cfg.allowed_roots(), strings(&[r"C:\B"]));
+        assert_eq!(cfg.recent_projects.len(), 2);
+    }
+
+    #[test]
+    fn settings_from_v1_0_0_lose_old_grants_and_the_silent_shell() {
+        let dir = TempDir::new("env_upgrade");
+        let env_file = dir.join(".env");
+        let folder = |name: &str| {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            canonical_clean_dir(&dir.join(name))
+        };
+        let (a, b, split) = (folder("a"), folder("b"), folder("C,C++,C#"));
+        let v1 = [
+            "PORT=9001\nMCP_API_KEY=keep_me\nMCP_NO_AUTH=false".to_string(),
+            format!("MCP_ACTIVE_PROJECT=\"{}\"\nMCP_ALLOWED_ROOTS=\"{},{},{},{}\"", b, b, a, split, dir.join("gone").display()),
+            "MCP_DENY_PATHS=\"/home/me/.ssh\"\nMCP_ENABLE_SHELL=true\nMCP_AUTOSTART_INITIALIZED=true\n".to_string(),
+        ]
+        .join("\n");
+        fs::write(&env_file, &v1).unwrap();
+
+        let notice = upgrade_env_file(&env_file).unwrap().expect("an upgrade happened");
+        assert_eq!(notice.removed_roots, [a.clone()], "missing folders and pieces of names are not listed");
+        assert!(notice.shell_disabled);
+
+        let cfg = read_config(&env_file).unwrap();
+        assert_eq!((cfg.port, cfg.api_key.as_str()), (9001, "keep_me"));
+        assert_eq!(cfg.allowed_roots(), [b.clone()]);
+        assert_eq!(cfg.recent_projects, [b, a]);
+        assert!(cfg.denied_paths.iter().any(|p| p.ends_with(".ssh")));
+        assert!(!cfg.shell_enabled);
+
+        let backups = fs::read_dir(dir.path()).unwrap().flatten();
+        let backup = backups.into_iter().find(|e| e.file_name().to_string_lossy().contains(".backup.")).unwrap();
+        assert_eq!(fs::read_to_string(backup.path()).unwrap(), v1);
+        assert_eq!(upgrade_env_file(&env_file).unwrap(), None, "only once");
     }
 
     #[test]
     fn env_file_always_locked_in_deny_paths_even_if_omitted() {
         let env_file = PathBuf::from(r"C:\work\ai-handoff\.env");
-        let cfg = EnvConfig {
-            port: 8123,
-            active_project: None,
-            allowed_roots: vec![],
-            denied_paths: vec![], // intentionally omitted
-            shell_enabled: true,
-            command_timeout: 30_000,
-            max_output: 1_048_576,
-            api_key: "k2".to_string(),
-            data_dir_env: String::new(),
-            fallback_order: vec!["app".to_string(), "cli".to_string()],
-            autostart_server: true,
-            autostart_initialized: false,
-        };
-
-        let serialized = serialize_env_config(&env_file, &cfg);
-        let parsed = parse_env_content(&serialized);
-        let deny = split_path_list(parsed.get("MCP_DENY_PATHS").unwrap());
-        assert_eq!(deny.len(), 1);
-        assert_eq!(deny[0], r"C:\work\ai-handoff\.env");
-        assert_eq!(parsed.get("MCP_ACTIVE_PROJECT").unwrap(), "");
-        assert_eq!(parsed.get("MCP_ALLOWED_ROOTS").unwrap(), "");
+        let text = serialize_env_config(&env_file, &EnvConfig { port: 8123, ..EnvConfig::default() });
+        let back = reread(&env_file, &text);
+        assert_eq!(back.denied_paths, strings(&[r"C:\work\ai-handoff\.env"]));
+        assert_eq!(back.active_project, None);
+        assert!(back.allowed_roots().is_empty());
     }
 
     #[test]
-    fn fresh_env_init_leaves_active_project_and_allowed_roots_empty() {
-        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let tmp_dir = std::env::temp_dir().join(format!("ahm_env_init_{}_{}", std::process::id(), stamp));
-        let env_file = tmp_dir.join(".env");
+    fn first_run_grants_nothing_and_keeps_the_shell_off() {
+        let dir = TempDir::new("env_init");
+        let env_file = dir.join(".env");
         ensure_env_initialized(&env_file).unwrap();
-        let cfg = read_config_from_env_file(&env_file);
-        let _ = fs::remove_dir_all(&tmp_dir);
-
+        let cfg = read_config(&env_file).unwrap();
         assert!(cfg.active_project.is_none());
-        assert!(cfg.allowed_roots.is_empty());
+        assert!(cfg.allowed_roots().is_empty());
+        assert!(!cfg.shell_enabled && !cfg.audit_detail);
         assert_eq!(cfg.fallback_order, vec!["app", "cli"]);
         assert!(!cfg.api_key.is_empty());
         assert!(cfg.denied_paths.iter().any(|p| p.ends_with(".env")));
+        assert_eq!(upgrade_env_file(&env_file).unwrap(), None);
     }
 
     #[test]
-    fn public_config_has_exact_v4_fields() {
-        let cfg = EnvConfig {
-            port: 8123,
-            active_project: Some(r"C:\proj".to_string()),
-            allowed_roots: vec![r"C:\proj".to_string()],
-            denied_paths: vec![r"C:\proj\.env".to_string()],
-            shell_enabled: true,
-            command_timeout: 30_000,
-            max_output: 1_048_576,
-            api_key: "secret".to_string(),
-            data_dir_env: String::new(),
-            fallback_order: vec!["app".to_string(), "cli".to_string()],
-            autostart_server: true,
-            autostart_initialized: true,
-        };
-        let v = serde_json::to_value(cfg.to_public()).unwrap();
-        let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 10);
-        for key in [
-            "port",
-            "activeProject",
-            "allowedRoots",
-            "deniedPaths",
-            "shellEnabled",
-            "commandTimeout",
-            "maxOutput",
-            "apiKey",
-            "fallbackOrder",
-            "autostartServer",
-        ] {
-            assert!(obj.contains_key(key), "missing key: {}", key);
+    fn a_missing_or_sample_key_is_replaced_when_the_settings_are_saved() {
+        let env_file = PathBuf::from("/x/.env");
+        let example = parse_env_content(include_str!("../../.env.example"));
+        assert_eq!(example["MCP_API_KEY"], SAMPLE_API_KEY);
+        for key in ["", SAMPLE_API_KEY] {
+            let cfg = EnvConfig { api_key: key.to_string(), ..EnvConfig::default() };
+            assert!(!cfg.has_private_key());
+            let saved = reread(&env_file, &serialize_env_config(&env_file, &cfg));
+            assert!(saved.has_private_key() && saved.api_key.len() >= 32);
         }
     }
 
     #[test]
-    fn is_path_denied_checks_exact_and_descendants_but_allows_parent() {
-        let denied = vec![
-            r"C:\Users\ADMIN\.ssh".to_string(),
-            r"C:\ai-handoff-mcp\.env".to_string(),
-        ];
-        assert!(is_path_denied(Path::new(r"C:\Users\ADMIN\.ssh"), &denied));
-        assert!(is_path_denied(Path::new(r"C:\Users\ADMIN\.ssh\keys"), &denied));
-        assert!(is_path_denied(Path::new(r"C:\ai-handoff-mcp\.env"), &denied));
-        assert!(!is_path_denied(Path::new(r"C:\ai-handoff-mcp"), &denied));
-        assert!(!is_path_denied(Path::new(r"C:\Users\ADMIN\.ssh-notes"), &denied));
+    fn data_folder_follows_the_same_rule_as_the_server() {
+        let root = if cfg!(windows) { r"C:\app" } else { "/opt/app" };
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(resolve_data_dir(Path::new(root), " "), Path::new(root).join("data"));
+        assert_eq!(resolve_data_dir(Path::new(root), "store/../kho"), PathBuf::from(format!("{}{}kho", root, sep)));
+        assert_eq!(resolve_data_dir(Path::new(root), "~/kho"), home_dir().join("kho"));
+        let absolute = if cfg!(windows) { r"D:\kho" } else { "/srv/kho" };
+        assert_eq!(resolve_data_dir(Path::new(root), absolute), PathBuf::from(absolute));
     }
 
     #[test]

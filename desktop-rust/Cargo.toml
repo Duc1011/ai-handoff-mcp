@@ -1,6 +1,6 @@
 [package]
 name = "ai-handoff-mcp-app"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "AI Handoff MCP — Native Windows Desktop App with System Tray"
 
@@ -16,6 +16,16 @@ ureq = "2"
 base64 = "0.22"
 getrandom = "0.2"
 chrono = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# Same version that rfd, muda and tray-icon already use.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
 
 [profile.release]
 opt-level = "s"

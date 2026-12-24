@@ -1,0 +1,542 @@
+/**
+ * End-to-end checks: the real desktop app, the real MCP server over HTTP and stdio, one data folder.
+ *
+ *   node tests/integration.mjs                      use the app built in desktop-rust/target
+ *   node tests/integration.mjs --package <folder>   use an unpacked release folder
+ *   node tests/integration.mjs --only R4            run only cases whose name contains "R4"
+ *   node tests/integration.mjs --window             also start the app once with its real window, hidden
+ *   node tests/integration.mjs --keep               keep the temporary folder for inspection
+ *
+ * Runs in a temporary folder with random ports and stand-in CLIs. The app is started with
+ * --headless, which opens no window and never writes the Windows start-up entry.
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { createRunner, httpJson, isRunning, IS_WIN, REPO_ROOT, waitFor, Workspace } from './helpers/harness.mjs';
+
+function parseArgs(argv) {
+  const opts = { packageDir: null, exe: null, only: '', window: false, keep: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--package') opts.packageDir = path.resolve(argv[++i]);
+    else if (argv[i] === '--exe') opts.exe = path.resolve(argv[++i]);
+    else if (argv[i] === '--only') opts.only = argv[++i] ?? '';
+    else if (argv[i] === '--window') opts.window = true;
+    else if (argv[i] === '--keep') opts.keep = true;
+    else throw new Error(`Unknown option: ${argv[i]}`);
+  }
+  return opts;
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const { test, finish } = createRunner(opts);
+const ws = new Workspace(opts);
+
+const V1_HISTORY = path.join(REPO_ROOT, 'tests', 'fixtures', 'hub-v1.0.0.json');
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
+
+/** The command Windows would run at sign-in under this app's name. */
+function startupEntry() {
+  if (!IS_WIN) return '';
+  const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+  return spawnSync('reg', ['query', key, '/v', 'AIHandoffMCP'], { encoding: 'utf8' }).stdout ?? '';
+}
+const startupBefore = startupEntry();
+
+/** Hand the project over to an AI's CLI and wait until the stand-in CLI has received the message. */
+async function handOffToCli(app, targetAi, mode, extra = {}) {
+  ws.clearCliCalls();
+  ws.setCliMode(mode);
+  const res = await app.post('/api/handoff/switch', { targetAi, mode: 'review', instruction: 'Do it', order: ['cli'], ...extra });
+  await waitFor(() => ws.cliCalls().length === 1, { what: 'the CLI to receive the message' });
+  return res;
+}
+
+console.log(`\nDesktop + MCP end-to-end checks`);
+console.log(`App:  ${ws.exe}`);
+console.log(`Temp: ${ws.base}\n`);
+
+try {
+  console.log('The five problems reproduced on v1.0.0');
+
+  await test('R1 desktop and MCP share one history, and interleaved writes keep everything', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('r1-a');
+    await app.selectProject(A);
+    const mcp = await app.mcp();
+    await mcp.call('get_handoff_context', { projectDir: A });
+
+    await app.post('/api/hub/task', { title: 'From desktop', fromAi: 'user', toAi: 'claude' });
+    const ctx = await mcp.call('get_handoff_context', { projectDir: A });
+    assert.equal(ctx.activeTasks.length, 1, 'MCP must see the task the desktop just created');
+
+    await mcp.call('save_checkpoint', { ai: 'claude', projectDir: A, summary: 'cp via MCP' });
+    assert.equal(app.hubOnDisk().tasks.length, 1, 'saving a checkpoint must not drop the desktop task');
+
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.all([
+        app.post('/api/hub/task', { title: `desktop ${i}`, fromAi: 'user', toAi: 'claude' }),
+        mcp.call('handoff_task', { title: `mcp ${i}`, fromAi: 'claude', toAi: 'gemini' }),
+      ]);
+    }
+    const disk = app.hubOnDisk();
+    assert.equal(disk.tasks.length, 17);
+    assert.equal(new Set(disk.tasks.map((t) => t.id)).size, 17, 'task ids must be unique');
+    assert.equal(disk.checkpoints.length, 1);
+    const state = await app.state();
+    assert.equal(state.hub.tasks.length, 17);
+    assert.equal(state.latestCheckpoint?.summary, 'cp via MCP');
+    await app.quit();
+  });
+
+  await test('R2 switching project leaves access to the new project only', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('r2-a'), ws.project('r2-b')];
+    await app.selectProject(A);
+    await app.selectProject(B);
+    const mcp = await app.mcp();
+    const info = await mcp.call('get_platform_info');
+    assert.deepEqual(info.allowedRoots, [B]);
+    await assert.rejects(
+      mcp.call('read_file', { path: path.join(A, 'only-in-r2-a.txt') }),
+      /PATH_OUTSIDE_ROOTS/,
+      'files of the previous project must be out of reach',
+    );
+    assert.match(await mcp.call('read_file', { path: path.join(B, 'only-in-r2-b.txt') }), /content of r2-b/);
+    await app.quit();
+  });
+
+  await test('R3 a project without history never receives another project\'s checkpoint', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('r3-a'), ws.project('r3-b')];
+    await app.selectProject(A);
+    let mcp = await app.mcp();
+    await mcp.call('save_checkpoint', { ai: 'claude', projectDir: A, summary: 'SENTINEL_FROM_A', nextFocus: 'SENTINEL_FROM_A' });
+    await app.selectProject(B);
+    mcp = await app.mcp();
+    const ctx = await mcp.call('get_handoff_context', { projectDir: B });
+    assert.equal(ctx.latestCheckpoint, null);
+    const state = await app.state();
+    assert.equal(state.latestCheckpoint, null);
+    ws.clearCliCalls();
+    const res = await app.post('/api/handoff/switch', { targetAi: 'claude', mode: 'continue', instruction: '', order: ['cli'] });
+    assert.ok(!res.prompt.includes('SENTINEL_FROM_A'), 'the handoff message must not carry data of project A');
+    await app.waitPipeline();
+    assert.ok(!JSON.stringify(ws.cliCalls()).includes('SENTINEL_FROM_A'));
+    await app.quit();
+  });
+
+  await test('R4 cleared history stays cleared for every running client and after a restart', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('r4-a'), ws.project('r4-b')];
+    await app.selectProject(A);
+    let mcp = await app.mcp();
+    await mcp.call('save_checkpoint', { ai: 'claude', projectDir: A, summary: 'OLD_A' });
+    await app.selectProject(B);
+    mcp = await app.mcp();
+    const stdio = await app.mcpStdio();
+    await stdio.call('get_handoff_context', { projectDir: B });
+
+    await app.post('/api/data/clear');
+    assert.equal(app.hubOnDisk().checkpoints.length, 0);
+    await mcp.call('save_checkpoint', { ai: 'gemini', projectDir: B, summary: 'NEW_B via HTTP' });
+    await stdio.call('save_checkpoint', { ai: 'gemini', projectDir: B, summary: 'NEW_B via stdio' });
+
+    const summaries = () => app.hubOnDisk().checkpoints.map((c) => c.summary);
+    assert.deepEqual(summaries(), ['NEW_B via HTTP', 'NEW_B via stdio']);
+    await app.quit();
+    await app.start();
+    assert.equal((await app.state()).latestCheckpoint?.summary, 'NEW_B via stdio');
+    assert.deepEqual(summaries(), ['NEW_B via HTTP', 'NEW_B via stdio']);
+    await stdio.close();
+    await app.quit();
+  });
+
+  await test('R5 one handoff to the CLI makes one task and finishes it', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('r5-a');
+    await app.selectProject(A);
+    ws.clearCliCalls();
+    const res = await app.post('/api/handoff/switch', { targetAi: 'chatgpt', mode: 'review', instruction: 'Check R5', order: ['cli'] });
+    assert.equal(res.usedChannel, 'cli');
+    const run = await app.waitPipeline();
+    assert.equal(run.status, 'done');
+    assert.equal(ws.cliCalls().length, 1);
+    assert.match(ws.cliCalls()[0].prompt, /Check R5/);
+    const { tasks } = app.hubOnDisk();
+    assert.deepEqual(tasks.map((t) => [t.id, t.status]), [[res.taskId, 'done']]);
+    await app.quit();
+  });
+
+  console.log('\nHistory');
+
+  await test('desktop, HTTP and two stdio servers can write at the same time', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('many-a');
+    await app.selectProject(A);
+    const clients = [await app.mcp(), await app.mcpStdio(), await app.mcpStdio()];
+    const jobs = [];
+    for (let i = 0; i < 12; i += 1) {
+      jobs.push(app.post('/api/hub/task', { title: `desktop ${i}`, toAi: 'claude' }));
+      clients.forEach((c, n) => {
+        jobs.push(c.call('handoff_task', { title: `client ${n} ${i}`, fromAi: 'claude', toAi: 'gemini' }));
+        jobs.push(c.call('save_checkpoint', { ai: 'claude', summary: `checkpoint ${n} ${i}` }));
+      });
+    }
+    await Promise.all(jobs);
+    const { tasks, checkpoints } = app.hubOnDisk();
+    assert.equal(new Set(tasks.map((t) => t.title)).size, 48);
+    assert.deepEqual(tasks.map((t) => t.id).sort((a, b) => a - b), Array.from({ length: 48 }, (_, i) => i + 1));
+    assert.equal(new Set(checkpoints.map((c) => c.summary)).size, 36);
+    const leftovers = fs.readdirSync(app.dataDir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftovers, [], 'no temporary files are left behind');
+    await app.quit();
+  });
+
+  await test('an installation of v1.0.0 is upgraded without losing or mixing anything', async () => {
+    const app = await ws.app();
+    const [A, B] = [ws.project('up-a'), ws.project('up-b')];
+    const oldEnv = [
+      `PORT=${app.port}`, `MCP_API_KEY=${app.apiKey}`, 'MCP_NO_AUTH=false', `MCP_ACTIVE_PROJECT="${A}"`,
+      `MCP_ALLOWED_ROOTS="${A},${B},${ws.home}"`, 'MCP_ENABLE_SHELL=true', 'MCP_AUTOSTART_INITIALIZED=true', '',
+    ].join('\n');
+    fs.writeFileSync(app.envFile, oldEnv);
+    fs.mkdirSync(app.dataDir, { recursive: true });
+    fs.copyFileSync(V1_HISTORY, path.join(app.dataDir, 'hub.json'));
+    await app.start();
+    await app.waitServer();
+
+    const backups = path.join(app.dataDir, 'backups');
+    const copy = path.join(backups, fs.readdirSync(backups)[0], 'hub.json');
+    assert.equal(fs.readFileSync(copy, 'utf8'), fs.readFileSync(V1_HISTORY, 'utf8'));
+    const envCopy = fs.readdirSync(app.dir).find((f) => f.startsWith('.env.backup.'));
+    assert.equal(fs.readFileSync(path.join(app.dir, envCopy), 'utf8'), oldEnv);
+
+    const state = await app.state();
+    assert.deepEqual(state.config.allowedRoots, [A]);
+    assert.deepEqual(state.config.recentProjects, [A, B, ws.home]);
+    assert.equal(state.config.shellEnabled, false);
+    assert.equal(state.config.apiKey, app.apiKey);
+    assert.deepEqual(state.upgradeNotice.removedRoots, [B, ws.home]);
+    assert.equal(state.upgradeNotice.shellDisabled, true);
+    assert.deepEqual(state.hub.unassigned, { tasks: 2, checkpoints: 1, notes: 1, brief: 1 });
+    assert.equal(state.hub.tasks.length, 0);
+
+    const mcp = await app.mcp();
+    const before = await mcp.call('get_handoff_context', { projectDir: A });
+    assert.deepEqual([before.activeTasks, before.latestCheckpoint, before.sharedNotes], [[], null, []]);
+    assert.match(before.notice, /5 older record/);
+    await assert.rejects(mcp.call('claim_task', { id: 2, ai: 'chatgpt' }), /TASK_UNASSIGNED/);
+
+    const { records } = (await app.raw('GET', '/api/hub/unassigned')).json;
+    assert.equal(records.length, 5);
+    const picked = records.map(({ kind, id }) => ({ kind, id }));
+    assert.equal((await app.post('/api/hub/assign', { records: picked })).assigned, 5);
+    const after = await mcp.call('get_handoff_context', { projectDir: A });
+    assert.deepEqual(after.activeTasks.map((t) => [t.id, t.title]), [[2, 'Viết module lưu trữ']]);
+    assert.equal(after.brief.title, 'Dự án mẫu');
+    assert.equal(after.latestCheckpoint.summary, 'Checkpoint không ghi dự án');
+    assert.equal(after.notice, undefined);
+
+    await app.post('/api/notice/dismiss');
+    await app.quit();
+    await app.start();
+    assert.equal((await app.state()).upgradeNotice, null);
+    assert.equal(fs.readdirSync(backups).length, 1, 'upgraded only once');
+    await app.quit();
+  });
+
+  await test('a damaged history is reported everywhere, never overwritten, and can be restored', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('damaged-a');
+    await app.selectProject(A);
+    const [mcp, stdio] = [await app.mcp(), await app.mcpStdio()];
+    await mcp.call('save_checkpoint', { ai: 'claude', summary: 'last good state' });
+
+    const file = path.join(app.dataDir, 'hub.json');
+    fs.writeFileSync(file, '{"tasks": [');
+    for (const client of [mcp, stdio]) {
+      await assert.rejects(client.call('get_handoff_context'), /HUB_DATA_INVALID/);
+      await assert.rejects(client.call('save_checkpoint', { ai: 'claude', summary: 'x' }), /HUB_DATA_INVALID/);
+    }
+    const task = await app.raw('POST', '/api/hub/task', { title: 'x', toAi: 'claude' });
+    assert.equal(task.status, 500);
+    ws.clearCliCalls();
+    const handoff = await app.raw('POST', '/api/handoff/switch', { targetAi: 'claude', order: ['cli'] });
+    assert.equal(handoff.status, 500, 'a handoff that cannot be recorded does not start');
+    assert.equal(ws.cliCalls().length, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"tasks": [');
+    const state = await app.state();
+    assert.equal(state.hubDamaged, true);
+    assert.match(await mcp.call('read_file', { path: path.join(A, 'only-in-damaged-a.txt') }), /content of/, 'file tools keep working');
+
+    await app.post('/api/hub/restore');
+    assert.equal((await stdio.call('get_handoff_context')).latestCheckpoint.summary, 'last good state');
+    assert.equal((await app.state()).hubError, null);
+    await stdio.close();
+    await app.quit();
+  });
+
+  await test('clearing one project leaves the other project and the audit log alone', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('clear-a'), ws.project('clear-b')];
+    await app.selectProject(A);
+    const stdio = await app.mcpStdio();
+    await stdio.call('save_checkpoint', { ai: 'claude', summary: 'of A' });
+    await app.selectProject(B);
+    await stdio.call('save_checkpoint', { ai: 'claude', summary: 'of B' });
+    await app.post('/api/data/clear', { scope: 'project' });
+    assert.deepEqual(app.hubOnDisk().checkpoints.map((c) => c.summary), ['of A']);
+    assert.equal((await stdio.call('get_handoff_context')).latestCheckpoint, null);
+    assert.ok((await app.state()).audit.length > 0);
+    await app.selectProject(A);
+    assert.equal((await stdio.call('get_handoff_context')).latestCheckpoint.summary, 'of A');
+    await stdio.close();
+    await app.quit();
+  });
+
+  await test('MCP_DATA_DIR moves the history for the desktop app and every server', async () => {
+    const app = await ws.app('datadir', { MCP_DATA_DIR: './kho dữ liệu/../kho' });
+    app.dataDir = path.join(app.dir, 'kho');
+    await app.start();
+    const A = ws.project('datadir-a');
+    await app.selectProject(A);
+    const [mcp, stdio] = [await app.mcp(), await app.mcpStdio()];
+    await app.post('/api/hub/task', { title: 'desktop', toAi: 'claude' });
+    await mcp.call('handoff_task', { title: 'http', fromAi: 'x', toAi: 'claude' });
+    await stdio.call('handoff_task', { title: 'stdio', fromAi: 'x', toAi: 'claude' });
+    assert.deepEqual(app.hubOnDisk().tasks.map((t) => t.title), ['desktop', 'http', 'stdio']);
+    assert.equal((await app.state()).hub.tasks.length, 3);
+    assert.equal(fs.existsSync(path.join(app.dir, 'data')), false);
+    assert.match(app.readEnv().MCP_DATA_DIR, /kho/, 'the setting survives a save');
+    await stdio.close();
+    await app.quit();
+  });
+
+  console.log('\nAccess');
+
+  await test('an open stdio client follows project switches and permission changes at once', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B, extra] = [ws.project('live-a'), ws.project('live-b'), ws.project('live-extra')];
+    await app.selectProject(A);
+    const stdio = await app.mcpStdio();
+    const read = (dir) => stdio.call('read_file', { path: path.join(dir, `only-in-${path.basename(dir)}.txt`) });
+    const run = () => stdio.call('run_command', { command: 'echo shell-works', ...(IS_WIN ? { shell: 'cmd' } : {}) });
+    await read(A);
+    await assert.rejects(read(extra), /PATH_OUTSIDE_ROOTS/);
+    await assert.rejects(run(), /disabled/, 'the shell is off until the user turns it on');
+
+    await app.post('/api/config', { extraRoots: [extra], shellEnabled: true });
+    await read(extra);
+    assert.match((await run()).stdout, /shell-works/);
+    assert.deepEqual((await app.state()).config.allowedRoots, [A, extra]);
+
+    const switched = await app.selectProject(B);
+    assert.deepEqual(switched.removedExtraRoots, [extra]);
+    await read(B);
+    await assert.rejects(read(A), /PATH_OUTSIDE_ROOTS/);
+    await assert.rejects(read(extra), /PATH_OUTSIDE_ROOTS/, 'folders granted for the previous project are dropped');
+    await assert.rejects(stdio.call('get_handoff_context', { projectDir: A }), /PROJECT_NOT_OPEN/);
+    await app.post('/api/config', { shellEnabled: false });
+    await assert.rejects(run(), /disabled/);
+    await stdio.close();
+    await app.quit();
+  });
+
+  await test('file tools cannot reach the app\'s own data when the project contains it', async () => {
+    const app = await (await ws.app()).start();
+    await app.selectProject(app.dir);
+    const mcp = await app.mcp();
+    await mcp.call('save_checkpoint', { ai: 'claude', summary: 'private' });
+    for (const file of ['.env', 'data/hub.json', 'data/HANDOFF.md', 'data/audit.jsonl']) {
+      await assert.rejects(mcp.call('read_file', { path: path.join(app.dir, file) }), /PATH_DENIED/, file);
+    }
+    await app.quit();
+  });
+
+  await test('pictures the AI could not open are reported and left out of the message', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('img-a'), ws.project('img-b')];
+    await app.selectProject(A);
+    const [inside, outside, fake] = [path.join(A, 'in.png'), path.join(B, 'out.png'), path.join(A, 'fake.png')];
+    fs.writeFileSync(inside, PNG);
+    fs.writeFileSync(outside, PNG);
+    fs.writeFileSync(fake, 'text');
+    const { images } = await app.post('/api/images/check', { paths: [inside, outside, fake] });
+    assert.deepEqual(images.map((i) => i.problem !== null), [false, true, true]);
+    const res = await handOffToCli(app, 'claude', 'ok', { imagePaths: [inside, outside, fake] });
+    assert.ok(res.prompt.includes(inside) && !res.prompt.includes(outside) && !res.prompt.includes(fake));
+    assert.equal(res.skippedImages.length, 2);
+    assert.deepEqual((await app.state()).config.allowedRoots, [A], 'access is not widened for a picture');
+    await app.waitPipeline();
+    await app.quit();
+  });
+
+  await test('the dashboard shows data only after signing in with a one-time ticket', async () => {
+    const app = await (await ws.app()).start();
+    await app.selectProject(ws.project('dash-a'));
+    await app.post('/api/hub/task', { title: 'DASHBOARD_SECRET', toAi: 'claude' });
+    const at = (reqPath, options = {}) => httpJson({ port: app.port, reqPath, ...options });
+    const page = await at('/dashboard');
+    assert.equal(page.status, 200);
+    assert.ok(!page.text.includes('DASHBOARD_SECRET'));
+    assert.equal((await at('/api/dashboard')).status, 401);
+
+    const { url } = await app.post('/api/dashboard/open');
+    const ticket = new URL(url).hash.replace('#ticket=', '');
+    const signIn = () => at('/api/dashboard/session', { method: 'POST', body: { ticket } });
+    const { session } = (await signIn()).json;
+    const data = await at('/api/dashboard', { headers: { 'X-Dashboard-Session': session } });
+    assert.ok(data.text.includes('DASHBOARD_SECRET'));
+    assert.equal((await signIn()).status, 401, 'a ticket works once');
+    await app.quit();
+  });
+
+  await test('the desktop page and API refuse other websites', async () => {
+    const app = await (await ws.app()).start();
+    const ask = (reqPath, headers) => httpJson({ port: app.apiPort, reqPath, headers });
+    assert.equal((await ask('/', { Host: 'evil.example' })).status, 403, 'a domain pointed at 127.0.0.1');
+    assert.equal((await ask('/api/state', {})).status, 403, 'no key');
+    assert.equal((await ask('/api/state', { 'X-App-Token': app.token, 'X-Forwarded-For': '1.2.3.4' })).status, 403);
+    assert.equal((await ask('/api/state', { 'X-App-Token': app.token })).status, 200);
+    await app.quit();
+  });
+
+  console.log('\nTasks and processes');
+
+  await test('a CLI that fails closes its task, and its output stays out of the audit log', async () => {
+    const app = await (await ws.app()).start();
+    await app.selectProject(ws.project('fail-a'));
+    const res = await handOffToCli(app, 'gemini', 'fail');
+    assert.equal((await app.waitPipeline()).status, 'failed');
+    const { tasks } = app.hubOnDisk();
+    assert.deepEqual(tasks.map((t) => [t.id, t.status]), [[res.taskId, 'failed']]);
+    assert.match(tasks[0].notes.at(-1).note, /thoát với mã 3/);
+    const audit = fs.readFileSync(path.join(app.dataDir, 'audit.jsonl'), 'utf8');
+    assert.ok(audit.includes('pipeline_step') && !audit.includes('SENTINEL_CLI_OUTPUT') && !audit.includes('Do it'));
+    await app.quit();
+  });
+
+  await test('stopping the CLI cancels its task; quitting the app does too', async () => {
+    const app = await (await ws.app()).start();
+    await app.selectProject(ws.project('stop-a'));
+    const first = await handOffToCli(app, 'claude', 'hang');
+    await app.post('/api/pipeline/stop');
+    await waitFor(() => app.hubOnDisk().tasks[0].status === 'cancelled', { what: 'the task to be cancelled' });
+    const second = await handOffToCli(app, 'claude', 'hang');
+    await app.quit();
+    assert.deepEqual(app.hubOnDisk().tasks.map((t) => [t.id, t.status]), [[first.taskId, 'cancelled'], [second.taskId, 'cancelled']]);
+  });
+
+  await test('a handoff that no channel accepts is closed with the reason', async () => {
+    const app = await (await ws.app()).start();
+    await app.selectProject(ws.project('nochannel-a'));
+    ws.removeFakeCli('gemini');
+    try {
+      const res = await app.post('/api/handoff/switch', { targetAi: 'gemini', order: ['app', 'cli'] });
+      assert.deepEqual([res.ok, res.usedChannel, res.attempts.length], [false, null, 2]);
+      assert.ok(res.prompt.includes(`#${res.taskId}`), 'the message can still be sent by hand');
+      const [task] = app.hubOnDisk().tasks;
+      assert.equal(task.status, 'failed');
+      assert.match(task.notes.at(-1).note, /Không mở được kênh nào/);
+      const mcp = await app.mcp();
+      assert.equal((await mcp.call('claim_task', { id: res.taskId, ai: 'gemini' })).status, 'in_progress', 'an AI can still take it');
+    } finally {
+      ws.installFakeCli('gemini');
+    }
+    await app.quit();
+  });
+
+  await test('after a crash the leftover server is replaced and the interrupted task is closed', async () => {
+    const app = await (await ws.app()).start();
+    await app.selectProject(ws.project('crash-a'));
+    const res = await handOffToCli(app, 'claude', 'hang');
+    const old = await app.health();
+    await app.crash();
+    process.kill(ws.cliCalls()[0].pid);
+    assert.equal((await app.health()).pid, old.pid, 'the server outlived the app');
+
+    await app.start();
+    await app.waitServer();
+    const now = await app.health();
+    assert.notEqual(now.pid, old.pid);
+    assert.equal(isRunning(old.pid), false, 'the old server is gone');
+    const task = app.hubOnDisk().tasks.find((t) => t.id === res.taskId);
+    assert.equal(task.status, 'failed');
+    assert.match(task.notes.at(-1).note, /đóng khi CLI còn đang chạy/);
+    await app.quit();
+  });
+
+  await test('a busy port is reported, the project stays selected, and retry works', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('busy-a');
+    const other = net.createServer().listen(app.port, '127.0.0.1');
+    await new Promise((resolve) => other.once('listening', resolve));
+    const res = await app.selectProject(A);
+    assert.deepEqual([res.activeProject, res.serverReady], [A, false]);
+    assert.match(res.serverError, new RegExp(`${app.port} đang bận`));
+    assert.ok(other.listening, 'the other program is left alone');
+    const state = await app.state();
+    assert.deepEqual([state.projectRequired, state.running.server], [false, false]);
+    await new Promise((resolve) => other.close(resolve));
+    await app.post('/api/server/restart');
+    assert.equal((await app.state()).running.server, true);
+    await app.quit();
+  });
+
+  await test('a server that ends by itself is reported, and can be started again', async () => {
+    const app = await (await ws.app()).start();
+    await app.selectProject(ws.project('died-a'));
+    process.kill((await app.health()).pid);
+    // Ask all the time, like the window does.
+    const state = await waitFor(
+      async () => {
+        const now = await app.state();
+        return now.lastError ? now : null;
+      },
+      { what: 'the app to notice', everyMs: 5 },
+    );
+    assert.match(state.lastError, /dừng đột ngột/);
+    assert.equal(state.running.server, false);
+    await app.post('/api/server/restart');
+    const after = await app.state();
+    assert.deepEqual([after.running.server, after.lastError], [true, '']);
+    await app.quit();
+  });
+
+  await test('the server of another installation is never stopped', async () => {
+    const [one, two] = [await ws.app(), await ws.app()];
+    await one.start();
+    await one.selectProject(ws.project('two-installs'));
+    const { pid } = await one.health();
+    two.writeEnv({ ...two.readEnv(), PORT: one.port });
+    await two.start();
+    const res = await two.selectProject(ws.project('two-installs'));
+    assert.equal(res.serverReady, false);
+    assert.equal((await one.health()).pid, pid);
+    await two.quit();
+    await one.quit();
+  });
+
+  if (opts.window) {
+    await test('the app opens its real window and tray icon, and quits by itself', async () => {
+      const app = await ws.app();
+      await app.start({ args: ['--minimized'] });
+      const profile = path.join(app.dir, 'AI-Handoff-MCP.exe.WebView2');
+      await waitFor(() => fs.existsSync(profile), { what: 'WebView2 to start', timeoutMs: 40000 });
+      assert.equal((await app.state()).projectRequired, true);
+      await app.quit();
+      assert.equal(app.child.exitCode, 0);
+    });
+  }
+
+  await test('nothing was registered to start with Windows', async () => {
+    assert.equal(startupEntry(), startupBefore);
+  });
+} finally {
+  await ws.dispose(opts);
+}
+
+finish();

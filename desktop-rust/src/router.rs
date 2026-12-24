@@ -1,15 +1,10 @@
-use crate::pipeline::{detect_all_clis, CliToolInfo};
+use crate::pipeline::CliToolInfo;
+use crate::process::hide_window;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use std::sync::Mutex;
 
 const VALID_CHANNELS: [&str; 2] = ["app", "cli"];
 
@@ -39,19 +34,10 @@ struct StartAppEntry {
     app_id: String,
 }
 
-static START_APPS_CACHE: OnceLock<Mutex<Option<Vec<StartAppEntry>>>> = OnceLock::new();
+/// Installed Store apps, or `None` until they have been looked up.
+static START_APPS: Mutex<Option<Vec<StartAppEntry>>> = Mutex::new(None);
 
-fn start_apps_cache() -> &'static Mutex<Option<Vec<StartAppEntry>>> {
-    START_APPS_CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn hide_window(cmd: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-fn scan_start_apps() -> Vec<StartAppEntry> {
+fn query_start_apps() -> Vec<StartAppEntry> {
     if !cfg!(windows) {
         return Vec::new();
     }
@@ -93,12 +79,10 @@ fn scan_start_apps() -> Vec<StartAppEntry> {
     Vec::new()
 }
 
-fn get_cached_start_apps(force_refresh: bool) -> Vec<StartAppEntry> {
-    let mut guard = start_apps_cache().lock().unwrap();
-    if force_refresh || guard.is_none() {
-        *guard = Some(scan_start_apps());
-    }
-    guard.clone().unwrap_or_default()
+/// Ask Windows which Store apps are installed. Takes a second or two, so it runs in the background.
+pub fn scan_start_apps() {
+    let apps = query_start_apps();
+    *START_APPS.lock().unwrap() = Some(apps);
 }
 
 fn local_app_data() -> Option<PathBuf> {
@@ -356,38 +340,20 @@ fn cli_detail_from_tools(tools: &[CliToolInfo], cli_id: &str, missing_label: &st
     }
 }
 
-fn detect_channels_inner(force_refresh: bool) -> Vec<AiChannelStatus> {
-    let start_apps = get_cached_start_apps(force_refresh);
-    let cli_tools = detect_all_clis();
-
+/// Ways to reach each AI, from the last scan. Cheap: starts no program.
+pub fn channels(cli_tools: &[CliToolInfo]) -> Vec<AiChannelStatus> {
+    let start_apps = START_APPS.lock().unwrap().clone().unwrap_or_default();
+    let channel = |id: &str, name: &str, app: ChannelDetail, cli: &str, missing: &str| AiChannelStatus {
+        id: id.to_string(),
+        name: name.to_string(),
+        app,
+        cli: cli_detail_from_tools(cli_tools, cli, missing),
+    };
     vec![
-        AiChannelStatus {
-            id: "claude".to_string(),
-            name: "Claude".to_string(),
-            app: detect_claude_app(&start_apps),
-            cli: cli_detail_from_tools(&cli_tools, "claude", "Chưa cài Claude CLI"),
-        },
-        AiChannelStatus {
-            id: "chatgpt".to_string(),
-            name: "ChatGPT".to_string(),
-            app: detect_chatgpt_app(&start_apps),
-            cli: cli_detail_from_tools(&cli_tools, "codex", "Chưa cài Codex CLI"),
-        },
-        AiChannelStatus {
-            id: "gemini".to_string(),
-            name: "Gemini".to_string(),
-            app: detect_gemini_app(&start_apps),
-            cli: cli_detail_from_tools(&cli_tools, "gemini", "Chưa cài Gemini CLI"),
-        },
+        channel("claude", "Claude", detect_claude_app(&start_apps), "claude", "Chưa cài Claude CLI"),
+        channel("chatgpt", "ChatGPT", detect_chatgpt_app(&start_apps), "codex", "Chưa cài Codex CLI"),
+        channel("gemini", "Gemini", detect_gemini_app(&start_apps), "gemini", "Chưa cài Gemini CLI"),
     ]
-}
-
-pub fn detect_channels() -> Vec<AiChannelStatus> {
-    detect_channels_inner(false)
-}
-
-pub fn refresh_channels() -> Vec<AiChannelStatus> {
-    detect_channels_inner(true)
 }
 
 fn parse_valid_channels_only(raw: Option<&str>) -> Vec<String> {
@@ -492,88 +458,6 @@ pub fn launch_app_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn build_handoff_packet(
-    from_ai: &str,
-    to_ai: &str,
-    working_dir: &str,
-    mode: &str,
-    summary: &str,
-    image_paths: &[String],
-    task_id: Option<&str>,
-) -> String {
-    let from_label = from_ai.trim();
-    let to_label = to_ai.trim();
-    let dir_label = working_dir.trim();
-    let mode_label = mode.trim();
-    let summary_label = summary.trim();
-
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "=== BÀN GIAO AI HANDOFF ({} → {}) ===",
-        if from_label.is_empty() { "user" } else { from_label },
-        if to_label.is_empty() { "ai" } else { to_label }
-    ));
-
-    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-        lines.push(format!("Task ID trên Hub: #{}", tid));
-    }
-    if !dir_label.is_empty() {
-        lines.push(format!("Thư mục dự án: {}", dir_label));
-    }
-    if !mode_label.is_empty() {
-        lines.push(format!("Chế độ chuyển tiếp: {}", mode_label));
-    }
-
-    lines.push(String::new());
-    lines.push("Nội dung / Tóm tắt bàn giao:".to_string());
-    if summary_label.is_empty() {
-        lines.push("(Chưa có mô tả chi tiết — hãy gọi Local MCP `get_handoff_context` để kiểm tra checkpoint mới nhất.)".to_string());
-    } else {
-        lines.push(summary_label.to_string());
-    }
-
-    let valid_images: Vec<&str> = image_paths
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    lines.push(String::new());
-    if !valid_images.is_empty() {
-        lines.push("Ảnh đính kèm:".to_string());
-        for p in &valid_images {
-            lines.push(format!("- {}", p));
-        }
-        lines.push(
-            "→ Hãy dùng công cụ Local MCP `read_image` với các đường dẫn trên để kiểm tra trực tiếp trước khi xử lý."
-                .to_string(),
-        );
-    } else {
-        lines.push(
-            "Ghi chú ảnh: Nếu cần kiểm tra file ảnh trong dự án, hãy gọi Local MCP `read_image`."
-                .to_string(),
-        );
-    }
-
-    lines.push(String::new());
-    lines.push("Yêu cầu tiếp theo:".to_string());
-    lines.push("1. Gọi Local MCP `get_handoff_context` để lấy đầy đủ ngữ cảnh và checkpoint chung.".to_string());
-    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-        lines.push(format!(
-            "2. Khi xong, lưu checkpoint (`save_checkpoint`) hoặc cập nhật task #{} (`complete_task` / `add_task_note`) qua Local MCP.",
-            tid
-        ));
-    } else {
-        lines.push(
-            "2. Khi xong, lưu kết quả lại qua Local MCP (`save_checkpoint` / `save_brief` / `complete_task`)."
-                .to_string(),
-        );
-    }
-
-    lines.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,33 +491,6 @@ mod tests {
             vec!["app", "cli"]
         );
         assert_eq!(parse_request_order(None, &default_order), vec!["app", "cli"]);
-    }
-
-    #[test]
-    fn build_handoff_packet_with_and_without_images_and_task_id() {
-        let with_all = build_handoff_packet(
-            "claude",
-            "chatgpt",
-            r"C:\work\demo",
-            "app",
-            "Đã sửa lỗi layout header, nhờ review responsive.",
-            &[r"C:\work\demo\shot1.png".to_string()],
-            Some("42"),
-        );
-        assert!(with_all.contains("claude → chatgpt"));
-        assert!(with_all.contains("Task ID trên Hub: #42"));
-        assert!(with_all.contains(r"Thư mục dự án: C:\work\demo"));
-        assert!(with_all.contains("Chế độ chuyển tiếp: app"));
-        assert!(with_all.contains(r"- C:\work\demo\shot1.png"));
-        assert!(with_all.contains("read_image"));
-        assert!(with_all.contains("get_handoff_context"));
-        assert!(with_all.contains("task #42"));
-
-        let minimal = build_handoff_packet("gemini", "claude", "", "cli", "Tóm tắt ngắn", &[], None);
-        assert!(minimal.contains("gemini → claude"));
-        assert!(!minimal.contains("Task ID trên Hub:"));
-        assert!(minimal.contains("read_image"));
-        assert!(minimal.contains("save_checkpoint"));
     }
 
     #[test]

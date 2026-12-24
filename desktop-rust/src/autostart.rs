@@ -1,14 +1,10 @@
+use crate::process::hide_window;
+use crate::storage::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const VALUE_NAME: &str = "AIHandoffMCP";
@@ -23,8 +19,7 @@ struct InstanceLock {
 
 fn reg_command() -> Command {
     let mut cmd = Command::new("reg.exe");
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    hide_window(&mut cmd);
     cmd
 }
 
@@ -32,14 +27,37 @@ pub fn format_autostart_command(exe_path: &Path) -> String {
     format!("\"{}\" --minimized", exe_path.to_string_lossy())
 }
 
+/// The command Windows runs at sign-in under this app's name, whichever copy registered it.
+pub fn registered_command() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, name) = (wide(RUN_KEY.trim_start_matches(r"HKCU\")), wide(VALUE_NAME));
+        let mut buffer = [0u16; 2048];
+        let mut bytes = std::mem::size_of_val(&buffer) as u32;
+        // SAFETY: both strings end with 0 and `bytes` holds the size of `buffer` in bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status == 0 {
+            let text = &buffer[..bytes as usize / 2];
+            return Some(String::from_utf16_lossy(text).trim_end_matches('\0').to_string());
+        }
+    }
+    None
+}
+
 pub fn is_autostart_enabled() -> bool {
-    let Ok(output) = reg_command()
-        .args(["query", RUN_KEY, "/v", VALUE_NAME])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success()
+    registered_command().is_some()
 }
 
 pub fn set_autostart(exe_path: &Path, enabled: bool) -> Result<(), String> {
@@ -104,9 +122,6 @@ fn write_instance_lock_with_pid(
     focus_token: &str,
     pid: u32,
 ) -> Result<(), String> {
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("Không thể tạo thư mục {}: {}", data_dir.display(), e))?;
-
     let lock = InstanceLock {
         port,
         focus_token: focus_token.to_string(),
@@ -114,18 +129,7 @@ fn write_instance_lock_with_pid(
     };
     let json = serde_json::to_string_pretty(&lock)
         .map_err(|e| format!("Không thể serialize app-instance.json: {}", e))?;
-
-    let target = instance_lock_path(data_dir);
-    let tmp = data_dir.join(format!("app-instance.json.tmp.{}", pid));
-    fs::write(&tmp, json.as_bytes())
-        .map_err(|e| format!("Không thể ghi file tạm lock: {}", e))?;
-
-    if let Err(err) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Không thể cập nhật app-instance.json: {}", err));
-    }
-
-    Ok(())
+    atomic_write(&instance_lock_path(data_dir), &json)
 }
 
 fn read_instance_lock(data_dir: &Path) -> Option<InstanceLock> {
@@ -175,22 +179,7 @@ pub fn try_focus_existing_instance(data_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "ai_handoff_autostart_test_{}_{}_{}",
-            label,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::storage::testing::TempDir;
 
     #[test]
     fn autostart_command_formatting_quotes_path_and_adds_minimized() {
@@ -203,7 +192,8 @@ mod tests {
 
     #[test]
     fn instance_lock_roundtrip_and_pid_safe_clear() {
-        let dir = make_temp_dir("lock");
+        let temp = TempDir::new("instance_lock");
+        let dir = temp.path().to_path_buf();
         assert_eq!(instance_lock_path(&dir), dir.join("app-instance.json"));
 
         write_instance_lock_with_pid(&dir, 45678, "tok-abc-123", 11111).unwrap();
@@ -223,7 +213,5 @@ mod tests {
 
         // Missing-file clear is a safe no-op
         clear_instance_lock_for_pid(&dir, 11111);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

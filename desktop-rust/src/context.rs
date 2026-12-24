@@ -1,15 +1,10 @@
+use crate::process::hide_window;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_GIT_CHANGED_FILES: usize = 40;
 const MAX_NON_GIT_FILES: usize = 15;
@@ -60,14 +55,6 @@ pub struct ProjectContextSnapshot {
     pub diff_stat: String,
     pub diff_excerpt: String,
     pub scanned_at: String,
-}
-
-fn hide_window(cmd: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
 }
 
 fn now_iso() -> String {
@@ -396,7 +383,7 @@ pub fn scan_project_context(working_dir: &Path) -> ProjectContextSnapshot {
     }
 }
 
-fn mode_label_vi(mode: &str) -> &'static str {
+pub fn mode_label_vi(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "review" => "Review dự án",
         "continue" => "Làm tiếp công việc",
@@ -448,6 +435,7 @@ pub fn build_switch_prompt(
     checkpoint_next_focus: Option<&str>,
     user_note: &str,
     image_paths: &[String],
+    task_id: Option<u64>,
 ) -> String {
     let ai_name = ai_display_name(target_ai);
     let mode_label = mode_label_vi(mode);
@@ -468,6 +456,9 @@ pub fn build_switch_prompt(
                 _ => String::new(),
             };
             lines.push(format!("Dự án: {}{}", project_dir, branch_suffix));
+        }
+        if let Some(id) = task_id {
+            lines.push(format!("Task bàn giao: #{}", id));
         }
 
         let cp_ai = clean_opt(checkpoint_ai);
@@ -540,6 +531,12 @@ pub fn build_switch_prompt(
             );
         }
         lines.push(mode_instruction.to_string());
+        if let Some(id) = task_id {
+            lines.push(format!(
+                "Khi xong, gọi Local MCP tool `complete_task` với id={} và lưu lại bằng `save_checkpoint`.",
+                id
+            ));
+        }
         return lines.join("\n");
     }
 
@@ -803,9 +800,11 @@ mod tests {
             Some("Hoàn thiện UI form"),
             "Ưu tiên sửa bug lưu file",
             &images,
+            Some(7),
         );
 
         assert!(prompt.contains("get_handoff_context"));
+        assert!(prompt.contains("Task bàn giao: #7") && prompt.contains("`complete_task` với id=7"));
         assert!(prompt.contains("C:\\demo\\app"));
         assert!(prompt.contains("Làm tiếp công việc"));
         assert!(prompt.contains("Đang làm chức năng đăng nhập"));
@@ -860,6 +859,7 @@ mod tests {
             Some("Chạy lại unit test"),
             "Xem kỹ phần Unicode",
             &["C:\\demo\\ui.png".to_string()],
+            None,
         );
 
         assert!(prompt.contains("Gemini"));
@@ -895,8 +895,10 @@ mod tests {
             None,
             "",
             &[],
+            None,
         );
         assert!(improve.contains("Tối ưu & cải thiện"));
+        assert!(!improve.contains("Task bàn giao") && !improve.contains("complete_task"));
 
         let default_mode = build_switch_prompt(
             "claude",
@@ -910,6 +912,7 @@ mod tests {
             None,
             "",
             &[],
+            None,
         );
         assert!(default_mode.contains("Review dự án"));
     }

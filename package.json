@@ -1,7 +1,7 @@
 {
   "name": "ai-handoff-mcp",
-  "version": "1.0.0",
-  "description": "100% local AI Handoff MCP server and Windows desktop app with CLI runner, checkpoints, sandboxed filesystem/shell, and audit logging.",
+  "version": "1.0.1",
+  "description": "Local MCP server and Windows desktop app for handing work between AIs: checkpoints, tasks per project, folder-limited file tools, CLI runner and audit log.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -11,9 +11,11 @@
     "start": "node src/server.mjs",
     "launcher": "node src/launcher.mjs",
     "test": "node tests/verify.mjs",
-    "test:rust": "cargo test --offline --manifest-path desktop-rust/Cargo.toml",
-    "build:rust": "cargo build --release --offline --manifest-path desktop-rust/Cargo.toml",
-    "release": "powershell -ep bypass -File scripts/build-release.ps1"
+    "test:integration": "node tests/integration.mjs",
+    "setup:rust": "cargo fetch --locked --manifest-path desktop-rust/Cargo.toml",
+    "test:rust": "cargo test --locked --manifest-path desktop-rust/Cargo.toml",
+    "build:rust": "cargo build --release --locked --manifest-path desktop-rust/Cargo.toml",
+    "release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

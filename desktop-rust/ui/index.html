@@ -172,6 +172,22 @@
     font-size: 12.5px;
     text-align: left;
   }
+  .project-choices { display: flex; flex-direction: column; gap: 6px; width: 100%; max-height: 260px; overflow-y: auto; }
+  .project-choice {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .project-choice:hover { background: var(--surface-3); border-color: #465d82; }
+  .project-choice span { font-family: var(--font-mono); font-size: 11px; color: var(--muted); word-break: break-all; }
   .gate-foot {
     font-size: 11.5px;
     color: var(--muted);
@@ -432,6 +448,7 @@
     color: #7dd3fc;
     font-family: var(--font-mono);
   }
+  .badge-btn { cursor: pointer; font-family: inherit; white-space: nowrap; flex-shrink: 0; }
   .badge-lock { background: rgba(100, 116, 139, 0.16); border-color: rgba(148, 163, 184, 0.35); color: #cbd5e1; }
 
   .ai-tag {
@@ -473,6 +490,10 @@
   }
   .banner.warn { background: var(--amber-bg); border-color: var(--amber-border); color: #fde68a; }
   .banner.error { background: var(--danger-bg); border-color: var(--danger-border); color: #fecaca; }
+  .banner.info { background: var(--accent-bg); border-color: var(--accent-border); color: #dbeafe; }
+  .banner ul { margin: 4px 0 0; padding-left: 18px; }
+  .banner li { margin-top: 3px; }
+  .banner code { font-family: var(--font-mono); font-size: 11.5px; word-break: break-all; }
 
   .card {
     background: var(--surface);
@@ -915,6 +936,7 @@
     color: var(--text-soft);
     max-width: 240px;
   }
+  .img-chip.bad { border-color: var(--amber-border); background: var(--amber-bg); color: #fde68a; }
   .img-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .img-chip-del {
     border: none;
@@ -1419,6 +1441,10 @@
   }
   .modal-title { margin: 0 0 8px; font-size: 15.5px; font-weight: 700; }
   .modal-body { font-size: 13px; color: var(--text-soft); margin-bottom: 16px; }
+  .modal-body .path-list { max-height: 300px; margin-top: 10px; }
+  .modal-body p { margin: 0 0 8px; }
+  .choice-row { display: flex; align-items: flex-start; gap: 9px; padding: 8px 2px; cursor: pointer; }
+  .choice-row input { margin-top: 3px; accent-color: #3b82f6; }
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
 
   .toast-wrap {
@@ -1520,7 +1546,8 @@
     <p class="gate-desc">Local MCP sẽ chỉ mở quyền cho đúng thư mục bạn chọn (file nhạy cảm như <code>.env</code>, <code>.ssh</code>, trình duyệt luôn tự động khóa).</p>
     <div id="gateErrorBox" class="gate-error hidden"></div>
     <button type="button" id="btnGatePickProject" class="btn btn-primary btn-gate">📁 Chọn thư mục dự án</button>
-    <div class="gate-foot">100% chạy cục bộ trên máy bạn (127.0.0.1) · Không mở cổng ra Internet</div>
+    <div id="gateRecent" class="project-choices hidden"></div>
+    <div class="gate-foot">Server và lịch sử nằm trên máy bạn (127.0.0.1). App và CLI của từng AI vẫn gửi nội dung tới nhà cung cấp AI đó.</div>
   </div>
 </div>
 
@@ -1559,6 +1586,8 @@
       <span class="project-pill-label">Dự án:</span>
       <span id="topProjectPath" class="project-pill-path">Chưa chọn thư mục</span>
     </div>
+    <button type="button" id="topExtraRoots" class="badge badge-warn badge-btn hidden"></button>
+    <button type="button" id="topShellOn" class="badge badge-warn badge-btn hidden" title="AI chạy được lệnh với toàn bộ quyền tài khoản Windows của bạn. Bấm để xem.">Shell đang bật</button>
     <button type="button" id="btnTopChangeProject" class="btn btn-sm">📁 Đổi dự án</button>
   </div>
 
@@ -1580,10 +1609,26 @@
     <span>⚠</span>
     <div><strong>Mất kết nối tạm thời</strong> tới dịch vụ cục bộ. Đang tự động kết nối lại...</div>
   </div>
+  <div id="hubErrorBanner" class="banner error hidden">
+    <span>⛔</span>
+    <div id="hubErrorText" class="flex-1"></div>
+    <button type="button" id="btnRestoreHub" class="btn btn-sm">Khôi phục bản tốt gần nhất</button>
+  </div>
   <div id="lastErrorBanner" class="banner error hidden">
     <span>⛔</span>
     <div id="lastErrorText" class="flex-1"></div>
-    <button type="button" id="btnReclaimBanner" class="btn btn-sm">🧹 Dọn cổng &amp; Bật lại</button>
+    <button type="button" id="btnRetryServer" class="btn btn-sm">🔄 Thử lại</button>
+  </div>
+  <div id="upgradeBanner" class="banner info hidden">
+    <span>ℹ</span>
+    <div id="upgradeText" class="flex-1"></div>
+    <button type="button" id="btnDismissUpgrade" class="btn btn-sm">Đã hiểu</button>
+  </div>
+  <div id="unassignedBanner" class="banner info hidden">
+    <span>🗂</span>
+    <div id="unassignedText" class="flex-1"></div>
+    <button type="button" id="btnShowUnassigned" class="btn btn-sm btn-primary">Xem và gán</button>
+    <button type="button" id="btnUnassignedLater" class="btn btn-sm btn-ghost">Để sau</button>
   </div>
 
   <!-- Section 1: Current Shift (Checkpoint & Real Changes) -->
@@ -1635,7 +1680,7 @@
     <div class="card-head">
       <div class="card-title-group">
         <h2 class="card-title">Chọn AI tiếp theo &amp; Giao yêu cầu cụ thể</h2>
-        <span class="card-sub">Tự do chọn bất kỳ AI nào — chạy 100% qua Local MCP / CLI</span>
+        <span class="card-sub">Lời nhắn và nội dung AI đọc sẽ được gửi tới nhà cung cấp của AI bạn chọn</span>
       </div>
     </div>
 
@@ -1670,6 +1715,8 @@
       </div>
     </div>
 
+    <div id="imageWarning" class="banner warn hidden"></div>
+
     <div class="submit-row">
       <div id="channelModeHint" class="channel-hint">Ưu tiên mở App + chép sẵn lệnh gọi Checkpoint, lỗi thì tự chuyển sang CLI.</div>
       <button type="button" id="btnSwitchSubmit" class="btn btn-claude btn-switch-main">Chuyển sang Claude →</button>
@@ -1698,7 +1745,7 @@
       </div>
       <div class="btn-row">
         <span id="pollLabel" class="muted-text">Tự đồng bộ mỗi 2,5 giây</span>
-        <button type="button" id="btnClearHistory" class="btn btn-xs btn-ghost">🗑 Xóa lịch sử &amp; Log</button>
+        <button type="button" id="btnClearHistory" class="btn btn-xs btn-ghost">🗑 Xóa lịch sử...</button>
       </div>
     </div>
     <div id="recentHistoryList" class="recent-list">
@@ -1716,7 +1763,7 @@
         <div class="drawer-sub">Theo dõi mọi tool Local MCP mà AI đã gọi và trạng thái thực thi</div>
       </div>
       <div class="btn-row">
-        <button type="button" id="btnClearAudit" class="btn btn-sm btn-danger">🗑 Xóa lịch sử &amp; Log</button>
+        <button type="button" id="btnClearAudit" class="btn btn-sm btn-danger">🗑 Xóa lịch sử &amp; Log...</button>
         <button type="button" id="btnCloseAudit" class="btn btn-sm btn-ghost">✕ Đóng</button>
       </div>
     </div>
@@ -1743,6 +1790,7 @@
               <option value="err">Chỉ Lỗi</option>
             </select>
           </div>
+          <div id="auditDetailHint" class="muted-text spacer-top-sm"></div>
           <div class="table-wrap spacer-top">
             <table class="audit-table">
               <thead>
@@ -1786,7 +1834,7 @@
         <div class="toggle-box">
           <div>
             <div class="toggle-title">Khởi động cùng Windows (chạy ngầm)</div>
-            <div class="toggle-desc">Thu gọn xuống khay hệ thống (--minimized)</div>
+            <div id="autostartDesc" class="toggle-desc">Thu gọn xuống khay hệ thống. Chỉ đăng ký khi bạn bật.</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="optAutostartEnabled" />
@@ -1829,7 +1877,7 @@
         <div class="sub-card">
           <div class="sub-card-head">
             <h3 class="sub-card-title">Trạng thái Local MCP Server</h3>
-            <a id="btnOpenDashboard" class="btn btn-xs btn-ghost hidden" href="#" target="_blank" rel="noopener noreferrer">Mở Dashboard ↗</a>
+            <button type="button" id="btnOpenDashboard" class="btn btn-xs btn-ghost hidden">Mở Dashboard ↗</button>
           </div>
           <div class="stat-mini-grid">
             <div class="stat-mini">
@@ -1839,15 +1887,14 @@
             </div>
             <div class="stat-mini">
               <div class="stat-mini-label">Quyền Shell</div>
-              <div id="miniShellVal" class="stat-mini-val ok">Bật</div>
-              <div id="miniShellSub" class="muted-text">Trong phạm vi dự án</div>
+              <div id="miniShellVal" class="stat-mini-val ok">Tắt</div>
+              <div id="miniShellSub" class="muted-text">AI không chạy được lệnh</div>
             </div>
           </div>
           <div class="btn-row">
             <button type="button" id="btnStartServer" class="btn btn-sm btn-success">Bật Server</button>
             <button type="button" id="btnStopServer" class="btn btn-sm btn-danger">Dừng Server</button>
             <button type="button" id="btnRestartServer" class="btn btn-sm">Khởi động lại</button>
-            <button type="button" id="btnReclaimSettings" class="btn btn-sm">🧹 Dọn cổng &amp; Bật lại</button>
           </div>
         </div>
 
@@ -1913,6 +1960,15 @@
 
         <div class="sub-card">
           <div class="sub-card-head">
+            <h3 class="sub-card-title">Thư mục cấp thêm quyền (MCP_EXTRA_ROOTS)</h3>
+            <button type="button" id="btnPickExtra" class="btn btn-xs">+ Cấp thêm thư mục</button>
+          </div>
+          <div class="muted-text">AI đọc và sửa được file trong dự án đang mở và các thư mục dưới đây. Khi bạn đổi dự án, các quyền này tự bỏ.</div>
+          <div id="extraRootsList" class="path-list spacer-top-sm"></div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-card-head">
             <h3 class="sub-card-title">Đường dẫn bị khóa (MCP_DENY_PATHS)</h3>
             <button type="button" id="btnPickDenied" class="btn btn-xs">+ Chặn thư mục</button>
           </div>
@@ -1924,17 +1980,33 @@
         </div>
 
         <div class="sub-card">
-          <h3 class="sub-card-title">Quyền chạy lệnh &amp; Cổng kết nối</h3>
+          <h3 class="sub-card-title">Quyền chạy lệnh &amp; Audit Log</h3>
+          <div class="muted-text">Hai mục này có hiệu lực ngay khi bật hoặc tắt.</div>
           <div class="spacer-top-sm toggle-box">
             <div>
               <div class="toggle-title">Cho phép chạy lệnh Shell (MCP_ENABLE_SHELL)</div>
-              <div class="toggle-desc">AI có thể chạy lệnh build/test bên trong thư mục dự án</div>
+              <div class="toggle-desc">Lệnh chạy với toàn bộ quyền của tài khoản Windows, không bị giới hạn trong thư mục dự án.</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="optShellEnabled" />
               <span class="switch-slider"></span>
             </label>
           </div>
+          <div class="spacer-top-sm toggle-box">
+            <div>
+              <div class="toggle-title">Lưu nội dung chi tiết vào Audit Log (MCP_AUDIT_DETAIL)</div>
+              <div class="toggle-desc">Khi tắt, log chỉ có tên tool, thời gian, trạng thái và đường dẫn. Khi bật, log có thêm lệnh, đoạn mã và tóm tắt.</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optAuditDetail" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <h3 class="sub-card-title">Cổng kết nối &amp; giới hạn</h3>
+          <div class="muted-text">Bấm “Lưu cấu hình” để áp dụng. Riêng cổng mới cần khởi động lại Local MCP.</div>
           <div class="grid-3 spacer-top">
             <div class="field">
               <label class="field-label" for="optPort">PORT</label>
@@ -2039,6 +2111,7 @@
     <div id="modalBody" class="modal-body"></div>
     <div class="modal-foot">
       <button type="button" id="modalCancel" class="btn btn-sm btn-ghost">Hủy</button>
+      <button type="button" id="modalSecondary" class="btn btn-sm hidden"></button>
       <button type="button" id="modalConfirm" class="btn btn-sm btn-primary">Xác nhận</button>
     </div>
   </div>
@@ -2059,6 +2132,7 @@
   'use strict';
 
   var POLL_INTERVAL = 2500;
+  var POLL_INTERVAL_HIDDEN = 30000;
   var AI_LIST = ['claude', 'chatgpt', 'gemini'];
   var AI_META = {
     claude: { id: 'claude', name: 'Claude', cardTitle: 'Claude', btnLabel: 'Chuyển sang Claude →' },
@@ -2088,6 +2162,9 @@
   };
 
   var state = null;
+  var stateSeq = 0;
+  var stateShown = 0;
+  var statesPending = 0;
   var pollTimer = null;
   var isQuitting = false;
   var busyAction = false;
@@ -2096,12 +2173,12 @@
   var refreshingContext = false;
   var showKeys = false;
 
-  // Main workspace state (never overwritten by 2.5s polling)
+  // Main workspace state (never overwritten by polling)
   var selectedTargetAi = 'claude';
   var selectedMode = 'review';
   var channelMode = 'app-cli'; // 'app-cli' | 'direct-cli'
   var channelModeLockedUntil = 0;
-  var attachedImages = [];
+  var attachedImages = []; // [{ path, problem }], problem: why the AI cannot open it, or null
   var lastSwitchResult = null;
   var lastPromptText = '';
   var waitingCliRun = false;
@@ -2111,6 +2188,8 @@
   var lastCheckpointSig = '';
   var lastChannelsSig = '';
   var lastRecentSig = '';
+  var lastUpgradeSig = '';
+  var unassignedLater = false;
 
   // Drawer state
   var auditDrawerOpen = false;
@@ -2130,11 +2209,11 @@
   var plBusy = false;
   var openAuditRows = new Set();
   var modalConfirmFn = null;
+  var modalSecondaryFn = null;
 
   var settingsDraft = {
     deniedPaths: [],
     extraDeniedPaths: [],
-    shellEnabled: true,
     port: 8123,
     commandTimeout: 30000,
     maxOutput: 1048576
@@ -2163,9 +2242,8 @@
   }
 
   function baseName(p) {
-    var s = String(p || '').replace(/\\/g, '/');
-    var idx = s.lastIndexOf('/');
-    return idx >= 0 ? s.slice(idx + 1) : s;
+    var parts = String(p || '').split(/[\\/]+/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : String(p || '');
   }
 
   function normalizeAiId(val) {
@@ -2252,13 +2330,17 @@
     var btn = el('modalConfirm');
     btn.textContent = opts.confirmText || 'Xác nhận';
     btn.className = 'btn btn-sm ' + (opts.confirmClass || 'btn-primary');
+    el('modalSecondary').textContent = opts.secondaryText || '';
+    el('modalSecondary').classList.toggle('hidden', !opts.secondaryText);
     modalConfirmFn = opts.onConfirm || null;
+    modalSecondaryFn = opts.onSecondary || null;
     el('modalBackdrop').classList.add('open');
   }
 
   function closeModal() {
     el('modalBackdrop').classList.remove('open');
     modalConfirmFn = null;
+    modalSecondaryFn = null;
   }
 
   async function apiPost(path, payload) {
@@ -2280,13 +2362,19 @@
 
   async function fetchState() {
     if (isQuitting) return;
+    var seq = ++stateSeq;
+    statesPending++;
     try {
       var res = await fetch('/api/state', {
         cache: 'no-store',
         headers: { 'X-App-Token': window.__APP_TOKEN__ || '' }
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      state = await res.json();
+      var next = await res.json();
+      // The answer to a later request may already be on screen.
+      if (seq < stateShown) return;
+      stateShown = seq;
+      state = next;
       el('connLostBanner').classList.add('hidden');
       el('pollLabel').textContent = 'Đã đồng bộ · ' + new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       renderAll();
@@ -2295,12 +2383,22 @@
         el('connLostBanner').classList.remove('hidden');
         el('pollLabel').textContent = 'Đang kết nối lại...';
       }
+    } finally {
+      statesPending--;
     }
+  }
+
+  // While nobody can see the window there is no need to ask often.
+  function schedulePolling() {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(function () {
+      if (statesPending === 0) fetchState();
+    }, document.hidden ? POLL_INTERVAL_HIDDEN : POLL_INTERVAL);
   }
 
   function getActiveProject() {
     if (!state) return '';
-    return String(state.activeProject || (state.config && state.config.activeProject) || '').trim();
+    return String(state.activeProject || '').trim();
   }
 
   function getChannelForAi(aiId) {
@@ -2316,39 +2414,65 @@
     };
   }
 
+  function recentProjectsHtml() {
+    var leaveOut = [getActiveProject(), (state && state.missingProject) || ''].map(normPathKey);
+    var list = (state && state.config && state.config.recentProjects) || [];
+    return list.filter(function (p) { return leaveOut.indexOf(normPathKey(p)) === -1; }).map(function (p) {
+      return '<button type="button" class="project-choice" data-open-project="' + escapeHtml(p) + '"><strong>' +
+        escapeHtml(baseName(p)) + '</strong><span>' + escapeHtml(p) + '</span></button>';
+    }).join('');
+  }
+
   function renderProjectGate() {
     var required = Boolean(state && state.projectRequired);
-    var gate = el('projectGate');
-    gate.classList.toggle('hidden', !required);
+    el('projectGate').classList.toggle('hidden', !required);
     if (!required) {
       el('gateErrorBox').classList.add('hidden');
+      return;
     }
+    if (state.missingProject && el('gateErrorBox').classList.contains('hidden')) {
+      el('gateErrorBox').textContent = '⚠ Không tìm thấy thư mục ' + state.missingProject + '. Hãy nối lại ổ đĩa hoặc chọn dự án khác.';
+      el('gateErrorBox').classList.remove('hidden');
+    }
+    var html = recentProjectsHtml();
+    if (el('gateRecent').innerHTML !== html) el('gateRecent').innerHTML = html;
+    el('gateRecent').classList.toggle('hidden', !html);
   }
 
   function renderTopBar() {
     var run = (state && state.running) || {};
+    var cfg = (state && state.config) || {};
+    var lastError = (state && state.lastError) || '';
     var dot = el('topStatusDot');
     var txt = el('topStatusText');
     dot.className = 'status-dot';
     if (run.server) {
       dot.classList.add('online');
-      txt.textContent = 'Đang chạy';
+      txt.textContent = 'MCP sẵn sàng';
     } else if (run.starting) {
       dot.classList.add('starting');
-      txt.textContent = 'Đang khởi động...';
-    } else if (state && state.lastError) {
+      txt.textContent = 'Đang khởi động MCP...';
+    } else if (lastError) {
       dot.classList.add('error');
-      txt.textContent = 'Đang dừng';
+      txt.textContent = 'MCP chưa chạy được';
     } else {
-      txt.textContent = 'Đang dừng';
+      txt.textContent = 'MCP đang tắt';
     }
 
-    if (state && state.lastError) {
-      el('lastErrorBanner').classList.remove('hidden');
-      el('lastErrorText').innerHTML = '<strong>Lỗi gần nhất:</strong> ' + escapeHtml(state.lastError);
-    } else {
-      el('lastErrorBanner').classList.add('hidden');
-    }
+    // The project stays open either way; this is only about whether AI apps can connect.
+    el('lastErrorBanner').classList.toggle('hidden', !lastError || run.starting);
+    el('lastErrorText').innerHTML = '<strong>AI chưa kết nối được tới Local MCP.</strong> ' + escapeHtml(lastError);
+
+    var hubError = (state && state.hubError) || '';
+    el('hubErrorBanner').classList.toggle('hidden', !hubError);
+    el('hubErrorText').innerHTML = '<strong>Không đọc được lịch sử bàn giao.</strong> ' + escapeHtml(hubError);
+    el('btnRestoreHub').classList.toggle('hidden', !(state && state.hubDamaged));
+
+    var extra = cfg.extraRoots || [];
+    el('topExtraRoots').classList.toggle('hidden', extra.length === 0);
+    el('topExtraRoots').textContent = '+' + extra.length + ' thư mục';
+    el('topExtraRoots').title = 'AI còn truy cập được:\n' + extra.join('\n');
+    el('topShellOn').classList.toggle('hidden', !cfg.shellEnabled);
 
     var active = getActiveProject();
     var pEl = el('topProjectPath');
@@ -2362,6 +2486,38 @@
     el('topAuditBadge').textContent = String(auditCount);
   }
 
+  function renderUpgradeNotice() {
+    var n = (state && state.upgradeNotice) || null;
+    var sig = JSON.stringify([n, Boolean(state && state.autostartEnabled)]);
+    if (sig === lastUpgradeSig) return;
+    lastUpgradeSig = sig;
+    el('upgradeBanner').classList.toggle('hidden', !n);
+    if (!n) return;
+    var items = [];
+    if (n.removedRoots && n.removedRoots.length) {
+      items.push('AI không còn truy cập được ' + n.removedRoots.length + ' thư mục của các dự án mở trước đây: ' +
+        n.removedRoots.map(function (p) { return '<code>' + escapeHtml(p) + '</code>'; }).join(', ') +
+        '. Nếu dự án hiện tại cần thư mục nào, hãy cấp lại trong Cài đặt → Bảo mật &amp; Thư mục.');
+    }
+    if (n.shellDisabled) {
+      items.push('Quyền chạy lệnh Shell đã được tắt. Bản cũ bật sẵn quyền này, và lệnh chạy với toàn bộ quyền tài khoản Windows của bạn.');
+    }
+    if (n.startsWithWindows && state.autostartEnabled) {
+      items.push('Bản cũ đã tự đăng ký khởi động cùng Windows. Nếu không cần, hãy <button type="button" class="btn btn-xs" data-autostart-off>tắt</button>');
+    }
+    if (n.separateHistory) {
+      items.push('App giờ dùng chung thư mục dữ liệu với server (MCP_DATA_DIR). Lịch sử riêng của app cũ vẫn còn ở <code>' + escapeHtml(n.separateHistory) + '</code>.');
+    }
+    el('upgradeText').innerHTML = '<strong>Đã nâng cấp cài đặt từ bản cũ.</strong><ul><li>' + items.join('</li><li>') + '</li></ul>';
+  }
+
+  function renderUnassigned() {
+    var u = (state && state.hub && state.hub.unassigned) || {};
+    var total = (u.tasks || 0) + (u.checkpoints || 0) + (u.notes || 0) + (u.brief || 0);
+    el('unassignedBanner').classList.toggle('hidden', total === 0 || unassignedLater);
+    el('unassignedText').innerHTML = '<strong>' + total + ' bản ghi từ bản cũ chưa rõ thuộc dự án nào.</strong> Chúng được để riêng và AI chưa thấy, cho tới khi bạn gán dự án.';
+  }
+
   function statusBadgeClass(st) {
     var s = String(st || '').trim();
     if (s === 'M') return 'st-M';
@@ -2373,9 +2529,7 @@
   }
 
   function renderContextSection() {
-    var cp = (state && state.latestCheckpoint)
-      ? state.latestCheckpoint
-      : ((state && state.hub && state.hub.latestCheckpoint) ? state.hub.latestCheckpoint : null);
+    var cp = (state && state.latestCheckpoint) || null;
     var cpSig = JSON.stringify(cp || null);
     if (cpSig !== lastCheckpointSig) {
       lastCheckpointSig = cpSig;
@@ -2490,7 +2644,8 @@
 
   function renderAiCards(force) {
     var cardsData = AI_LIST.map(function (id) { return getChannelForAi(id); });
-    var sig = JSON.stringify([cardsData, selectedTargetAi]);
+    var scanned = Boolean(state && state.channelsScanned);
+    var sig = JSON.stringify([cardsData, selectedTargetAi, scanned]);
     if (!force && sig === lastChannelsSig) return;
     lastChannelsSig = sig;
 
@@ -2511,7 +2666,9 @@
       for (var t = 0; t < types.length; t++) {
         var key = types[t];
         var info = ch[key] || { available: false, label: CHANNEL_LABEL[key], detail: '' };
-        var tip = (info.label || CHANNEL_LABEL[key]) + (info.detail ? ' — ' + info.detail : (info.available ? ' (Sẵn sàng)' : ' (Chưa phát hiện)'));
+        var tip = scanned
+          ? (info.label || CHANNEL_LABEL[key]) + (info.detail ? ' — ' + info.detail : (info.available ? ' (Sẵn sàng)' : ' (Chưa phát hiện)'))
+          : 'Đang tìm trên máy...';
         html += '<span class="ch-pill' + (info.available ? ' ok' : '') + '" title="' + escapeHtml(tip) + '">';
         html += '<span class="mini-dot"></span>' + CHANNEL_LABEL[key] + '</span>';
       }
@@ -2559,15 +2716,17 @@
 
   function renderAttachedImages() {
     var list = el('attachedImagesList');
-    if (!attachedImages.length) {
-      list.innerHTML = '';
-      return;
-    }
+    var bad = attachedImages.filter(function (img) { return img.problem; });
+    el('imageWarning').classList.toggle('hidden', bad.length === 0);
+    el('imageWarning').innerHTML = '<span>⚠</span><div><strong>AI sẽ không đọc được ' + bad.length + ' ảnh:</strong> ' +
+      bad.map(function (img) { return escapeHtml(baseName(img.path) + ' (' + img.problem + ')'); }).join(', ') +
+      '. Hãy chép ảnh vào thư mục dự án rồi chọn lại, hoặc tự kéo ảnh vào khung chat của AI.</div>';
+
     var html = '';
     for (var i = 0; i < attachedImages.length; i++) {
-      var p = attachedImages[i];
-      html += '<span class="img-chip" title="' + escapeHtml(p) + '">';
-      html += '<span class="img-chip-name">🖼 ' + escapeHtml(baseName(p)) + '</span>';
+      var img = attachedImages[i];
+      html += '<span class="img-chip' + (img.problem ? ' bad' : '') + '" title="' + escapeHtml(img.path + (img.problem ? ' — ' + img.problem : '')) + '">';
+      html += '<span class="img-chip-name">' + (img.problem ? '⚠ ' : '🖼 ') + escapeHtml(baseName(img.path)) + '</span>';
       html += '<button type="button" class="img-chip-del" data-del-img="' + i + '" title="Gỡ ảnh">×</button>';
       html += '</span>';
     }
@@ -2607,7 +2766,7 @@
       message = lastSwitchResult.message || '';
       attempts = Array.isArray(lastSwitchResult.attempts) ? lastSwitchResult.attempts : [];
       if (lastSwitchResult.usedChannel === 'cli') {
-        cls += isCliRunning ? ' info' : (pl && pl.status === 'failed' ? ' err' : ' ok');
+        cls += isCliRunning ? ' info' : (pl && pl.status === 'failed' ? ' err' : (pl && pl.status === 'cancelled' ? ' warn' : ' ok'));
       } else if (lastSwitchResult.ok === false) {
         cls += ' err';
       } else if (attempts.length > 1) {
@@ -2626,6 +2785,8 @@
       titleEl.textContent = '✅ CLI đã hoàn thành!';
     } else if (lastSwitchResult && lastSwitchResult.usedChannel === 'cli' && pl && pl.status === 'failed') {
       titleEl.textContent = '⛔ CLI gặp lỗi: ' + (pl.error || 'Xem output bên dưới');
+    } else if (lastSwitchResult && lastSwitchResult.usedChannel === 'cli' && pl && pl.status === 'cancelled') {
+      titleEl.textContent = '⏹ Đã dừng CLI.';
     } else {
       titleEl.textContent = message || 'Đã gửi yêu cầu bàn giao.';
     }
@@ -2648,12 +2809,12 @@
       trailEl.classList.add('hidden');
     }
 
-    if (lastSwitchResult && lastSwitchResult.taskId != null) {
-      metaEl.textContent = 'Đã ghi nhận bàn giao · Task #' + lastSwitchResult.taskId;
-      metaEl.classList.remove('hidden');
-    } else {
-      metaEl.classList.add('hidden');
-    }
+    var meta = [];
+    if (lastSwitchResult && lastSwitchResult.taskId != null) meta.push('Đã ghi nhận bàn giao · Task #' + lastSwitchResult.taskId);
+    var skipped = (lastSwitchResult && lastSwitchResult.skippedImages) || [];
+    if (skipped.length) meta.push('Không gửi kèm ' + skipped.length + ' ảnh vì AI không đọc được');
+    metaEl.textContent = meta.join(' · ');
+    metaEl.classList.toggle('hidden', meta.length === 0);
 
     var showTail = Boolean(lastSwitchResult && lastSwitchResult.usedChannel === 'cli' && pl && Array.isArray(pl.logs) && pl.logs.length > 0);
     if (showTail) {
@@ -2665,6 +2826,21 @@
     }
   }
 
+  var TASK_STATUS = {
+    pending: { text: 'Chờ nhận', cls: 'badge' },
+    in_progress: { text: 'Đang làm', cls: 'badge badge-info' },
+    done: { text: 'Xong', cls: 'badge badge-ok' },
+    failed: { text: 'Lỗi', cls: 'badge badge-danger' },
+    cancelled: { text: 'Đã dừng', cls: 'badge badge-warn' }
+  };
+
+  function taskStatusHtml(t) {
+    var st = TASK_STATUS[t.status] || { text: String(t.status || '?'), cls: 'badge' };
+    var notes = Array.isArray(t.notes) ? t.notes : [];
+    var why = t.status === 'done' ? t.resultSummary : (notes.length ? notes[notes.length - 1].note : '');
+    return '<span class="' + st.cls + '" title="' + escapeHtml(why || st.text) + '">' + escapeHtml(st.text) + '</span>';
+  }
+
   function renderRecentHistory() {
     var hub = (state && state.hub) || {};
     var tasks = Array.isArray(hub.tasks) ? hub.tasks.slice() : [];
@@ -2672,13 +2848,16 @@
     var recent = tasks.slice(0, 6);
     el('recentCountBadge').textContent = String(tasks.length);
 
-    var sig = JSON.stringify(recent.map(function (t) { return [t.id, t.title, t.fromAi, t.toAi, t.status, t.updatedAt]; }));
+    var unreadable = Boolean(state && state.hubError);
+    var sig = JSON.stringify([unreadable, recent.map(function (t) { return [t.id, t.title, t.fromAi, t.toAi, t.status, t.updatedAt]; })]);
     if (sig === lastRecentSig) return;
     lastRecentSig = sig;
 
     var listEl = el('recentHistoryList');
     if (!recent.length) {
-      listEl.innerHTML = '<div class="empty-state">Chưa có lượt bàn giao nào. Chọn AI ở trên và bấm nút Chuyển sang để bắt đầu.</div>';
+      listEl.innerHTML = '<div class="empty-state">' + (unreadable
+        ? 'Chưa đọc được lịch sử. Xem thông báo ở đầu trang.'
+        : 'Chưa có lượt bàn giao nào. Chọn AI ở trên và bấm nút Chuyển sang để bắt đầu.') + '</div>';
       return;
     }
 
@@ -2687,6 +2866,7 @@
       var t = recent[i];
       html += '<div class="recent-row">';
       html += '<div class="recent-main">';
+      html += taskStatusHtml(t);
       if (t.fromAi && t.fromAi !== 'user' && t.fromAi !== 'unknown') {
         html += '<span class="ai-tag ' + escapeHtml(normalizeAiId(t.fromAi)) + '">' + escapeHtml(aiDisplayName(t.fromAi)) + '</span>';
         html += '<span class="muted-text">→</span>';
@@ -2731,6 +2911,9 @@
     el('serverLogCountBadge').textContent = String(sLogs.length);
     if (!auditDrawerOpen) return;
 
+    el('auditDetailHint').textContent = state.config && state.config.auditDetail
+      ? 'Đang lưu cả nội dung chi tiết (lệnh, đoạn mã, tóm tắt). Tắt trong Cài đặt → Bảo mật & Thư mục.'
+      : 'Chỉ lưu tên tool, thời gian, trạng thái và đường dẫn. Nội dung được thay bằng số ký tự.';
     if (activeAuditTab === 'audit') {
       var filter = String(el('auditFilterInput').value || '').trim().toLowerCase();
       var sFilter = el('auditStatusFilter').value;
@@ -2802,6 +2985,9 @@
   function renderSettingsQuick() {
     if (!state) return;
     if (typeof state.autostartEnabled === 'boolean') el('optAutostartEnabled').checked = state.autostartEnabled;
+    el('autostartDesc').textContent = state.autostartElsewhere
+      ? 'Windows đang tự mở một bản khác: ' + state.autostartElsewhere + '. Bật để thay bằng bản này.'
+      : 'Thu gọn xuống khay hệ thống. Chỉ đăng ký khi bạn bật.';
     if (typeof state.autostartServer === 'boolean') el('optAutostartServer').checked = state.autostartServer;
   }
 
@@ -2810,19 +2996,12 @@
     var cfg = (state && state.config) || {};
     var serverUp = Boolean(run.server);
     var serverStarting = Boolean(run.starting);
-    var port = cfg.port || 8123;
-    var localUrl = 'http://127.0.0.1:' + port + '/mcp';
-
-    var dashBtn = el('btnOpenDashboard');
-    if (serverUp) {
-      dashBtn.classList.remove('hidden');
-      dashBtn.setAttribute('href', 'http://127.0.0.1:' + encodeURIComponent(String(port)) + '/dashboard');
-    } else {
-      dashBtn.classList.add('hidden');
-    }
+    var port = run.port || cfg.port || 8123;
+    var localUrl = 'http://127.0.0.1:' + (cfg.port || 8123) + '/mcp';
+    el('btnOpenDashboard').classList.toggle('hidden', !serverUp);
 
     var ms = el('miniServerVal');
-    if (serverUp) { ms.textContent = 'Đang chạy'; ms.className = 'stat-mini-val ok'; }
+    if (serverUp) { ms.textContent = 'Sẵn sàng'; ms.className = 'stat-mini-val ok'; }
     else if (serverStarting) { ms.textContent = 'Đang khởi động...'; ms.className = 'stat-mini-val warn'; }
     else { ms.textContent = 'Đang dừng'; ms.className = 'stat-mini-val off'; }
     el('miniServerSub').textContent = '127.0.0.1:' + port;
@@ -2830,6 +3009,7 @@
     var msh = el('miniShellVal');
     msh.textContent = cfg.shellEnabled ? 'Shell Bật' : 'Shell Tắt';
     msh.className = 'stat-mini-val ' + (cfg.shellEnabled ? 'warn' : 'ok');
+    el('miniShellSub').textContent = cfg.shellEnabled ? 'Toàn quyền tài khoản Windows' : 'AI không chạy được lệnh';
 
     var hasProject = Boolean(getActiveProject());
     el('btnStartServer').disabled = busyAction || serverUp || serverStarting || !hasProject;
@@ -2918,7 +3098,7 @@
   function computeConfigSig() {
     if (!state || !state.config) return '';
     var c = state.config;
-    return JSON.stringify([c.port, c.deniedPaths || [], Boolean(c.shellEnabled), c.commandTimeout, c.maxOutput, state.envFile || '']);
+    return JSON.stringify([c.port, c.deniedPaths || [], c.commandTimeout, c.maxOutput, state.envFile || '']);
   }
 
   function syncSettingsDraftFromState() {
@@ -2931,7 +3111,6 @@
         settingsDraft.deniedPaths.unshift(state.envFile);
       }
     }
-    settingsDraft.shellEnabled = Boolean(cfg.shellEnabled);
     settingsDraft.port = cfg.port || 8123;
     settingsDraft.commandTimeout = cfg.commandTimeout || 30000;
     settingsDraft.maxOutput = cfg.maxOutput || 1048576;
@@ -2941,12 +3120,24 @@
   }
 
   function renderSettingsInputs() {
-    el('optShellEnabled').checked = Boolean(settingsDraft.shellEnabled);
     el('optPort').value = settingsDraft.port;
     el('optCommandTimeout').value = settingsDraft.commandTimeout;
     el('optMaxOutput').value = settingsDraft.maxOutput;
     el('envFileHint').textContent = 'File: ' + ((state && state.envFile) ? state.envFile : '.env');
     renderDeniedList();
+  }
+
+  function renderAccess() {
+    var cfg = (state && state.config) || {};
+    el('optShellEnabled').checked = Boolean(cfg.shellEnabled);
+    el('optAuditDetail').checked = Boolean(cfg.auditDetail);
+    var extra = cfg.extraRoots || [];
+    var html = extra.length ? '' : '<div class="empty-state">Không có. AI chỉ truy cập được thư mục dự án đang mở.</div>';
+    extra.forEach(function (p) {
+      html += '<div class="path-item"><div class="path-info"><div class="path-main">' + escapeHtml(p) + '</div></div>' +
+        '<button type="button" class="btn btn-xs btn-danger" data-remove-extra="' + escapeHtml(p) + '">Bỏ quyền</button></div>';
+    });
+    if (el('extraRootsList').innerHTML !== html) el('extraRootsList').innerHTML = html;
   }
 
   function buildDeniedItems() {
@@ -3198,6 +3389,8 @@
     }
     renderProjectGate();
     renderTopBar();
+    renderUpgradeNotice();
+    renderUnassigned();
     renderContextSection();
     renderAiCards(false);
     syncModeChips();
@@ -3208,6 +3401,7 @@
 
     renderAuditDrawer();
     renderSettingsQuick();
+    renderAccess();
     renderLocalMcpTab();
     var cfgSig = computeConfigSig();
     if (!settingsInitialized || (!settingsDirty && cfgSig !== lastConfigSig)) {
@@ -3218,29 +3412,49 @@
   }
 
   // ── Actions ─────────────────────────────────────────────────────────
-  async function pickAndSelectProject(fromGate) {
+  async function openProject(path) {
+    var res = await apiPost('/api/project/select', { path: path });
+    var name = baseName(res.activeProject || path);
+    plWorkingDirInitialized = false;
+    el('plWorkingDir').value = res.activeProject || path;
+    lastContextSig = '';
+    var pl = state && state.cli && state.cli.pipeline;
+    if (!pl || pl.status !== 'running') {
+      lastSwitchResult = null;
+      lastPromptText = '';
+      waitingCliRun = false;
+    }
+    // Choosing the folder worked. Whether AI apps can connect is told separately.
+    if (res.serverError) showToast('Đã chọn dự án ' + name + ', nhưng Local MCP chưa sẵn sàng', 'warn');
+    else showToast('Đã mở dự án ' + name, 'ok');
+    if (res.removedExtraRoots && res.removedExtraRoots.length) {
+      showToast('Đã bỏ quyền ' + res.removedExtraRoots.length + ' thư mục cấp thêm của dự án trước', 'warn');
+    }
+    if (attachedImages.length) {
+      var paths = attachedImages.map(function (img) { return img.path; });
+      attachedImages = (await apiPost('/api/images/check', { paths: paths })).images;
+      renderAttachedImages();
+    }
+    await fetchState();
+  }
+
+  // `path` is a recent project; without it the folder dialog opens.
+  async function chooseProject(path) {
     if (pickingProject) return;
     pickingProject = true;
+    var fromGate = Boolean(state && state.projectRequired);
     var gateErr = el('gateErrorBox');
-    if (fromGate) gateErr.classList.add('hidden');
     var gateBtn = el('btnGatePickProject');
-    if (fromGate) {
-      gateBtn.disabled = true;
-      gateBtn.textContent = '⏳ Đang mở hộp thoại...';
-    }
+    gateBtn.disabled = true;
+    gateBtn.textContent = '⏳ Đang mở...';
     try {
-      var pickRes = await apiPost('/api/pick-folder', {});
-      if (pickRes.cancelled || !pickRes.path) return;
-      if (fromGate) gateBtn.textContent = '⏳ Đang thiết lập dự án...';
-      var selRes = await apiPost('/api/project/select', { path: pickRes.path });
-      if (selRes && selRes.projectContext && state) {
-        state.projectContext = selRes.projectContext;
+      if (!path) {
+        var pickRes = await apiPost('/api/pick-folder', {});
+        if (pickRes.cancelled || !pickRes.path) return;
+        path = pickRes.path;
       }
-      plWorkingDirInitialized = false;
-      el('plWorkingDir').value = selRes.activeProject || pickRes.path;
-      lastContextSig = '';
-      showToast('Đã mở dự án: ' + baseName(selRes.activeProject || pickRes.path), 'ok');
-      await fetchState();
+      await openProject(path);
+      gateErr.classList.add('hidden');
     } catch (e) {
       var msg = (e && e.message) ? e.message : 'Không thể chọn thư mục này.';
       if (fromGate) {
@@ -3254,6 +3468,21 @@
       gateBtn.disabled = false;
       gateBtn.textContent = '📁 Chọn thư mục dự án';
     }
+  }
+
+  function changeProject() {
+    var recent = recentProjectsHtml();
+    if (!recent) {
+      chooseProject();
+      return;
+    }
+    openModal({
+      title: 'Đổi dự án',
+      bodyHtml: '<p>AI chỉ truy cập được dự án bạn mở. Các dự án khác trong danh sách này không có quyền gì cho tới khi được mở lại.</p>' +
+        '<div class="project-choices">' + recent + '</div>',
+      confirmText: '📁 Chọn thư mục khác',
+      onConfirm: function () { chooseProject(); }
+    });
   }
 
   async function refreshContext() {
@@ -3310,7 +3539,7 @@
         targetAi: target,
         mode: selectedMode,
         instruction: instruction,
-        imagePaths: attachedImages.slice(),
+        imagePaths: attachedImages.map(function (img) { return img.path; }),
         order: order
       });
       lastSwitchResult = Object.assign({ targetAi: target }, res);
@@ -3354,27 +3583,135 @@
     if (!Number.isFinite(timeout) || timeout < 1000) { showToast('Timeout phải >= 1000 ms', 'warn'); return; }
     if (!Number.isFinite(maxOutput) || maxOutput < 1024) { showToast('MaxOutput phải >= 1024 bytes', 'warn'); return; }
 
-    var active = getActiveProject();
     var payload = {
       port: port,
-      allowedRoots: active ? [active] : ((state && state.config && Array.isArray(state.config.allowedRoots)) ? state.config.allowedRoots : []),
       deniedPaths: settingsDraft.deniedPaths.slice(),
-      shellEnabled: Boolean(el('optShellEnabled').checked),
-      autostartServer: Boolean(el('optAutostartServer').checked),
       commandTimeout: timeout,
       maxOutput: maxOutput,
       restart: Boolean(restart)
     };
 
     try {
-      await apiPost('/api/config', payload);
+      var res = await apiPost('/api/config', payload);
       settingsDraft.extraDeniedPaths = [];
-      showToast(restart ? 'Đã lưu cấu hình và khởi động lại Local MCP' : 'Đã lưu cấu hình', 'ok');
+      if (res.restartNeeded) showToast('Đã lưu. Cổng mới có hiệu lực sau khi khởi động lại Local MCP', 'warn');
+      else showToast(res.restarted ? 'Đã lưu cấu hình và khởi động lại Local MCP' : 'Đã lưu cấu hình', 'ok');
       await fetchState();
       syncSettingsDraftFromState();
     } catch (e) {
       showToast('Lưu cấu hình thất bại: ' + (e.message || e), 'err');
     }
+  }
+
+  // Settings that apply at once, without the save button.
+  function saveNow(change, message) {
+    return apiPost('/api/config', change).then(function () {
+      if (message) showToast(message, 'ok');
+    }).catch(function (e) {
+      showToast('Không lưu được: ' + (e.message || e), 'err');
+    }).then(fetchState);
+  }
+
+  function setShell(enabled) {
+    if (!enabled) {
+      saveNow({ shellEnabled: false }, 'Đã tắt quyền chạy lệnh');
+      return;
+    }
+    // Stays off until confirmed.
+    el('optShellEnabled').checked = false;
+    openModal({
+      title: 'Cho phép AI chạy lệnh?',
+      bodyHtml: '<p>AI sẽ chạy được <strong>mọi lệnh với toàn bộ quyền tài khoản Windows của bạn</strong>: đọc, sửa, xóa file ở bất kỳ đâu trên máy, cài chương trình và truy cập mạng.</p>' +
+        '<p>Giới hạn thư mục dự án và danh sách đường dẫn bị khóa chỉ áp dụng cho các tool đọc / sửa file, không áp dụng cho lệnh Shell.</p>' +
+        '<p>Chỉ bật khi bạn tin tưởng nội dung AI đang xử lý, và tắt lại khi không cần.</p>',
+      confirmText: 'Tôi hiểu, bật Shell',
+      confirmClass: 'btn-danger',
+      onConfirm: function () { saveNow({ shellEnabled: true }, 'Đã bật quyền chạy lệnh Shell'); }
+    });
+  }
+
+  function currentExtraRoots() {
+    return ((state && state.config && state.config.extraRoots) || []).slice();
+  }
+
+  function grantExtraRoot() {
+    apiPost('/api/pick-folder', { purpose: 'extra' }).then(function (res) {
+      if (res.cancelled || !res.path) return;
+      openModal({
+        title: 'Cấp thêm quyền cho thư mục này?',
+        bodyHtml: '<div class="mono-box">' + escapeHtml(res.path) + '</div><p class="spacer-top-sm">AI sẽ đọc và sửa được mọi file bên trong, cho tới khi bạn bỏ quyền hoặc đổi sang dự án khác.</p>',
+        confirmText: 'Cấp quyền',
+        onConfirm: function () { saveNow({ extraRoots: currentExtraRoots().concat(res.path) }, 'Đã cấp quyền ' + baseName(res.path)); }
+      });
+    }).catch(function (e) { showToast('Không mở được hộp thoại chọn thư mục: ' + (e.message || e), 'err'); });
+  }
+
+  function restoreHistory() {
+    openModal({
+      title: 'Khôi phục lịch sử?',
+      bodyHtml: '<p>App sẽ dùng lại bản tốt gần nhất (hub.json.bak). File đang hỏng được giữ lại bên cạnh với tên hub.damaged-….json.</p>',
+      confirmText: 'Khôi phục',
+      onConfirm: function () {
+        apiPost('/api/hub/restore', {}).then(function () { showToast('Đã khôi phục lịch sử', 'ok'); })
+          .catch(function (e) { showToast(e.message || String(e), 'err'); }).then(fetchState);
+      }
+    });
+  }
+
+  function openClearDialog() {
+    var name = baseName(getActiveProject());
+    openModal({
+      title: 'Xóa lịch sử',
+      bodyHtml:
+        '<label class="choice-row"><input type="radio" name="clearScope" value="project" checked /><span><strong>Chỉ dự án ' + escapeHtml(name) + '</strong><br>Task, checkpoint, ghi chú và tóm tắt của dự án này. Các dự án khác giữ nguyên.</span></label>' +
+        '<label class="choice-row"><input type="radio" name="clearScope" value="all" /><span><strong>Tất cả dự án</strong><br>Toàn bộ lịch sử, Audit Log, Server Log và các bản sao lưu tự động trong thư mục dữ liệu.</span></label>' +
+        '<p class="spacer-top-sm">Không thể hoàn tác.</p>',
+      confirmText: 'Xóa',
+      confirmClass: 'btn-danger',
+      onConfirm: function () {
+        var scope = document.querySelector('input[name="clearScope"]:checked').value;
+        apiPost('/api/data/clear', { scope: scope }).then(function () {
+          lastAuditSig = '';
+          openAuditRows.clear();
+          showToast(scope === 'all' ? 'Đã xóa toàn bộ lịch sử và log' : 'Đã xóa lịch sử của ' + name, 'ok');
+        }).catch(function (e) {
+          showToast('Không thể xóa: ' + (e.message || e), 'err');
+        }).then(fetchState);
+      }
+    });
+  }
+
+  function openAssignDialog() {
+    fetch('/api/hub/unassigned').then(function (res) { return res.json(); }).then(function (data) {
+      var records = data.records || [];
+      if (!records.length) return;
+      function assign(shared) {
+        var picked = [].slice.call(document.querySelectorAll('[data-unassigned]:checked')).map(function (box) {
+          var r = records[Number(box.getAttribute('data-unassigned'))];
+          return { kind: r.kind, id: r.id };
+        });
+        if (!picked.length) {
+          showToast('Hãy chọn ít nhất một bản ghi', 'warn');
+          return false;
+        }
+        apiPost('/api/hub/assign', { records: picked, shared: shared }).then(function (res) {
+          showToast('Đã gán ' + res.assigned + ' bản ghi', 'ok');
+        }).catch(function (e) { showToast('Không gán được: ' + (e.message || e), 'err'); }).then(fetchState);
+        return true;
+      }
+      openModal({
+        title: 'Bản ghi chưa gán dự án',
+        bodyHtml: '<p>Chọn các bản ghi thuộc dự án đang mở, <strong>' + escapeHtml(baseName(getActiveProject())) + '</strong>. Nội dung, trạng thái và thời gian giữ nguyên. Phần của dự án khác, hãy để lại rồi gán sau khi mở dự án đó.</p>' +
+          '<div class="path-list">' + records.map(function (r, i) {
+            return '<label class="path-item"><input type="checkbox" data-unassigned="' + i + '" checked />' +
+              '<div class="path-info"><div>' + escapeHtml(r.title) + '</div><div class="path-sub"><span>' + escapeHtml(formatTime(r.when)) + '</span><span>' + escapeHtml(r.detail) + '</span></div></div></label>';
+          }).join('') + '</div>',
+        confirmText: 'Gán cho dự án này',
+        onConfirm: function () { return assign(false); },
+        secondaryText: 'Dùng chung mọi dự án',
+        onSecondary: function () { return assign(true); }
+      });
+    }).catch(function (e) { showToast('Không đọc được danh sách: ' + (e.message || e), 'err'); });
   }
 
   function openAuditDrawer(tab) {
@@ -3480,9 +3817,35 @@
 
   function bindEvents() {
     // Gate & project change
-    el('btnGatePickProject').addEventListener('click', function () { pickAndSelectProject(true); });
-    el('btnTopChangeProject').addEventListener('click', function () { pickAndSelectProject(false); });
-    el('btnSecChangeProject').addEventListener('click', function () { pickAndSelectProject(false); });
+    el('btnGatePickProject').addEventListener('click', function () { chooseProject(); });
+    el('btnTopChangeProject').addEventListener('click', changeProject);
+    el('btnSecChangeProject').addEventListener('click', changeProject);
+    document.addEventListener('click', function (ev) {
+      var choice = ev.target.closest('[data-open-project]');
+      if (choice) {
+        closeModal();
+        chooseProject(choice.getAttribute('data-open-project'));
+      }
+    });
+
+    // Notices
+    el('btnDismissUpgrade').addEventListener('click', function () {
+      apiPost('/api/notice/dismiss', {}).then(fetchState).catch(function (e) { showToast(e.message || String(e), 'err'); });
+    });
+    el('upgradeText').addEventListener('click', function (ev) {
+      if (!ev.target.closest('[data-autostart-off]')) return;
+      apiPost('/api/autostart', { enabled: false }).then(function () {
+        showToast('Đã tắt khởi động cùng Windows', 'ok');
+      }).catch(function (e) { showToast(e.message || String(e), 'err'); }).then(fetchState);
+    });
+    el('btnShowUnassigned').addEventListener('click', openAssignDialog);
+    el('btnUnassignedLater').addEventListener('click', function () {
+      unassignedLater = true;
+      renderUnassigned();
+    });
+    el('btnRestoreHub').addEventListener('click', restoreHistory);
+    el('topExtraRoots').addEventListener('click', function () { openSettingsDrawer('security'); });
+    el('topShellOn').addEventListener('click', function () { openSettingsDrawer('security'); });
 
     // Top bar drawers
     el('btnOpenAudit').addEventListener('click', function () { openAuditDrawer(); });
@@ -3513,13 +3876,9 @@
 
     el('btnPickImages').addEventListener('click', function () {
       apiPost('/api/pick-images', {}).then(function (res) {
-        if (res.cancelled || !Array.isArray(res.paths)) return;
-        for (var k = 0; k < res.paths.length; k++) {
-          var pth = res.paths[k];
-          if (pth && !attachedImages.some(function (x) { return normPathKey(x) === normPathKey(pth); })) {
-            attachedImages.push(pth);
-          }
-        }
+        (res.images || []).forEach(function (img) {
+          if (!attachedImages.some(function (x) { return normPathKey(x.path) === normPathKey(img.path); })) attachedImages.push(img);
+        });
         renderAttachedImages();
       }).catch(function (e) {
         showToast('Không mở được hộp thoại chọn ảnh: ' + (e.message || e), 'err');
@@ -3617,30 +3976,14 @@
     el('btnRestartServer').addEventListener('click', function () {
       runServerAction(function () { return apiPost('/api/server/restart', {}); }, 'Đã khởi động lại Local MCP');
     });
-    function runReclaimServer() {
-      runServerAction(function () {
-        return apiPost('/api/server/reclaim', {}).then(function (res) {
-          var n = (res && Array.isArray(res.reclaimedPids)) ? res.reclaimedPids.length : 0;
-          showToast(n > 0 ? ('Đã dọn ' + n + ' tiến trình cũ và bật lại Local MCP') : 'Đã dọn cổng và bật lại Local MCP', 'ok');
-          return res;
-        });
-      }, '');
-    }
-    el('btnReclaimBanner').addEventListener('click', runReclaimServer);
-    el('btnReclaimSettings').addEventListener('click', runReclaimServer);
-    function runClearAllData() {
-      if (!window.confirm('Bạn có chắc muốn xóa sạch lịch sử bàn giao, checkpoint, Audit Log và Server Log cũ không?')) return;
-      apiPost('/api/data/clear', {}).then(function () {
-        lastAuditSig = '';
-        if (typeof openAuditRows !== 'undefined' && openAuditRows.clear) openAuditRows.clear();
-        showToast('Đã xóa sạch lịch sử & Log cũ', 'ok');
-        fetchState();
-      }).catch(function (err) {
-        showToast('Không thể xóa dữ liệu: ' + (err && err.message ? err.message : String(err)), 'err');
-      });
-    }
-    el('btnClearHistory').addEventListener('click', runClearAllData);
-    el('btnClearAudit').addEventListener('click', runClearAllData);
+    el('btnRetryServer').addEventListener('click', function () {
+      runServerAction(function () { return apiPost('/api/server/restart', {}); }, 'Local MCP đã sẵn sàng');
+    });
+    el('btnOpenDashboard').addEventListener('click', function () {
+      apiPost('/api/dashboard/open', {}).catch(function (e) { showToast(e.message || String(e), 'err'); });
+    });
+    el('btnClearHistory').addEventListener('click', openClearDialog);
+    el('btnClearAudit').addEventListener('click', openClearDialog);
     el('btnToggleKeys').addEventListener('click', function () { showKeys = !showKeys; renderLocalMcpTab(); });
     el('btnRegenKeys').addEventListener('click', openRegenKeysModal);
     el('btnCopyLocalUrl').addEventListener('click', function () {
@@ -3652,9 +3995,8 @@
     });
 
     // Security tab
-    var settingIds = ['optShellEnabled', 'optPort', 'optCommandTimeout', 'optMaxOutput'];
+    var settingIds = ['optPort', 'optCommandTimeout', 'optMaxOutput'];
     function markDirty() {
-      settingsDraft.shellEnabled = el('optShellEnabled').checked;
       settingsDraft.port = el('optPort').value;
       settingsDraft.commandTimeout = el('optCommandTimeout').value;
       settingsDraft.maxOutput = el('optMaxOutput').value;
@@ -3672,7 +4014,7 @@
     el('btnSaveConfig').addEventListener('click', function () { saveConfig(false); });
     el('btnSaveAndRestart').addEventListener('click', function () { saveConfig(true); });
     el('btnPickDenied').addEventListener('click', function () {
-      apiPost('/api/pick-folder', {}).then(function (res) { if (!res.cancelled && res.path) addDeniedPath(res.path); });
+      apiPost('/api/pick-folder', { purpose: 'denied' }).then(function (res) { if (!res.cancelled && res.path) addDeniedPath(res.path); });
     });
     el('btnAddDenied').addEventListener('click', function () {
       var v = el('manualDeniedInput').value;
@@ -3738,16 +4080,26 @@
       copyText(logs.join('\n'), 'log pipeline');
     });
 
-    // Modal & keyboard
-    el('modalCancel').addEventListener('click', closeModal);
-    el('modalConfirm').addEventListener('click', function () {
-      if (modalConfirmFn) {
-        var keep = modalConfirmFn();
-        if (keep !== false) closeModal();
-      } else {
-        closeModal();
-      }
+    // Access & logging
+    el('optShellEnabled').addEventListener('change', function () { setShell(this.checked); });
+    el('optAuditDetail').addEventListener('change', function () {
+      saveNow({ auditDetail: this.checked }, this.checked ? 'Audit Log sẽ lưu nội dung chi tiết' : 'Audit Log chỉ lưu thông tin cơ bản');
     });
+    el('btnPickExtra').addEventListener('click', grantExtraRoot);
+    el('extraRootsList').addEventListener('click', function (ev) {
+      var btn = ev.target.closest('[data-remove-extra]');
+      if (!btn) return;
+      var dir = btn.getAttribute('data-remove-extra');
+      saveNow({ extraRoots: currentExtraRoots().filter(function (p) { return p !== dir; }) }, 'Đã bỏ quyền ' + baseName(dir));
+    });
+
+    // Modal & keyboard. An action may return false to keep the dialog open.
+    function runModalAction(action) {
+      if (!action || action() !== false) closeModal();
+    }
+    el('modalCancel').addEventListener('click', closeModal);
+    el('modalConfirm').addEventListener('click', function () { runModalAction(modalConfirmFn); });
+    el('modalSecondary').addEventListener('click', function () { runModalAction(modalSecondaryFn); });
     el('modalBackdrop').addEventListener('click', function (ev) { if (ev.target === this) closeModal(); });
     document.addEventListener('keydown', function (ev) {
       if (ev.key === 'Escape') {
@@ -3764,8 +4116,12 @@
   syncChannelModeControls();
   syncSubmitButton();
   renderAttachedImages();
+  document.addEventListener('visibilitychange', function () {
+    schedulePolling();
+    if (!document.hidden) fetchState();
+  });
   fetchState();
-  pollTimer = setInterval(fetchState, POLL_INTERVAL);
+  schedulePolling();
 })();
 </script>
 </body>

@@ -5,11 +5,15 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { copyFolder } from './helpers/harness.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
+const FIXTURES = path.join(__dirname, 'fixtures');
+const IS_WIN = process.platform === 'win32';
 
 const EXPECTED_HUB_TOOLS = [
   'set_project_brief',
@@ -93,6 +97,9 @@ function cleanParentEnv(extra = {}) {
       delete env[key];
     }
   }
+  // `node` in a command means the Node.js that runs these tests.
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+  env[pathKey] = [path.dirname(process.execPath), env[pathKey]].filter(Boolean).join(path.delimiter);
   return { ...env, ...extra };
 }
 
@@ -300,6 +307,17 @@ function startServerProcess({ envFile, extraArgs = [], extraEnv = {} }) {
   return { child, getLogs };
 }
 
+/** Run a few lines of module code in a separate process. */
+async function runInProcess(code, ...args) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code, '--', ...args], {
+    cwd: ROOT_DIR,
+    env: cleanParentEnv(),
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  const [exitCode] = await once(child, 'exit');
+  return exitCode;
+}
+
 function importModule(relPath) {
   return import(pathToFileURL(path.join(ROOT_DIR, relPath)).href);
 }
@@ -316,6 +334,7 @@ async function main() {
   const tmpEnvInsideRoot = path.join(tmpRoot, '.env');
   const tmpDeniedInsideRoot = path.join(tmpRoot, 'secrets');
   const tmpDeniedFile = path.join(tmpDeniedInsideRoot, 'token.txt');
+  const tmpDeniedParent = path.join(tmpRoot, 'holds-private');
   const tmpSecretEnv = path.join(tmpBase, 'server.env');
   const tmpSecretEnvDisabled = path.join(tmpBase, 'server-disabled.env');
 
@@ -334,6 +353,8 @@ async function main() {
   fs.writeFileSync(path.join(tmpOutside, 'outside.txt'), 'outside secret\n', 'utf-8');
   fs.writeFileSync(tmpEnvInsideRoot, 'TOP_SECRET=1\n', 'utf-8');
   fs.writeFileSync(tmpDeniedFile, 'denied secret token\n', 'utf-8');
+  fs.mkdirSync(path.join(tmpDeniedParent, 'private'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDeniedParent, 'private', 'x.txt'), 'private\n', 'utf-8');
 
   const runningChildren = [];
 
@@ -346,81 +367,89 @@ async function main() {
     // 1. Config tests
     // -----------------------------------------------------------------------
     console.log('[1/8] Config (src/config.mjs)');
-    const { loadConfig } = await importModule('src/config.mjs');
+    const { assertUsableProject, joinPathList, loadConfig, splitPathList } = await importModule('src/config.mjs');
+    const configFrom = (entries, ...args) => {
+      writeEnvFile(tmpEnv, { MCP_API_KEY: 'abc-api-key', ...entries });
+      return withIsolatedEnv(() => loadConfig(['--env-file', tmpEnv, ...args]));
+    };
 
-    await runTest('loadConfig returns expected local-only defaults without tunnel/url-key fields', async () => {
-      await withIsolatedEnv(() => {
-        const missingEnv = path.join(tmpBase, 'does-not-exist.env');
-        const cfg = loadConfig(['--env-file', missingEnv]);
-        assert.equal(cfg.transport, 'http');
-        assert.equal(cfg.port, 8123);
-        assert.equal(cfg.host, '127.0.0.1');
-        assert.equal(cfg.shellEnabled, true);
-        assert.equal(cfg.commandTimeout, 30000);
-        assert.equal(cfg.maxOutput, 1048576);
-        assert.equal(cfg.activeProject, '');
-        assert.equal('tunnelEnabled' in cfg, false);
-        assert.equal('tunnelToken' in cfg, false);
-        assert.equal('publicUrl' in cfg, false);
-        assert.equal('urlApiKey' in cfg, false);
-        assert.ok(Array.isArray(cfg.allowedRoots) && cfg.allowedRoots.length >= 1);
-        assert.ok(Array.isArray(cfg.deniedPaths) && cfg.deniedPaths.length >= 1);
-        assert.equal(path.resolve(cfg.rootDir), path.resolve(ROOT_DIR));
-        assert.equal(path.resolve(cfg.envFile), path.resolve(missingEnv));
-      });
+    await runTest('defaults: loopback only, shell off, and no folder until the user chooses one', async () => {
+      const cfg = await configFrom({});
+      assert.equal(cfg.transport, 'http');
+      assert.equal(cfg.port, 8123);
+      assert.equal(cfg.host, '127.0.0.1');
+      assert.equal(cfg.shellEnabled, false);
+      assert.equal(cfg.auditDetail, false);
+      assert.equal(cfg.commandTimeout, 30000);
+      assert.equal(cfg.maxOutput, 1048576);
+      assert.equal(cfg.activeProject, '');
+      assert.deepEqual(cfg.allowedRoots, [], 'the home folder must not be used as a fallback');
+      assert.throws(() => assertUsableProject(cfg), /No project folder is set/);
+      assert.deepEqual(cfg.deniedPaths, [path.resolve(tmpEnv)]);
+      assert.equal(cfg.dataDir, path.join(path.resolve(ROOT_DIR), 'data'));
+      for (const gone of ['tunnelEnabled', 'tunnelToken', 'publicUrl', 'urlApiKey', 'noAuth']) assert.equal(gone in cfg, false);
     });
 
-    await runTest('loadConfig loads --env-file and preserves Windows backslashes', async () => {
-      await withIsolatedEnv(() => {
-        const winRoot1 = 'C:\\Users\\TestUser\\Projects';
-        const winRoot2 = 'D:\\Dev\\MyApp';
-        const winDeny = 'C:\\Users\\TestUser\\.ssh';
-        writeEnvFile(tmpEnv, {
-          MCP_PORT: '9234',
-          MCP_HOST: '127.0.0.1',
-          MCP_API_KEY: 'abc-api-key',
-          MCP_ALLOWED_ROOTS: `${winRoot1};${winRoot2}`,
-          MCP_DENY_PATHS: winDeny,
-          MCP_ENABLE_SHELL: 'false',
-          MCP_ACTIVE_PROJECT: winRoot1,
-        });
+    await runTest('an open project is the only folder, plus the ones granted on purpose', async () => {
+      const [A, B, C] = ['a', 'b', 'c'].map((n) => path.join(tmpBase, n));
+      const old = { MCP_ACTIVE_PROJECT: A, MCP_ALLOWED_ROOTS: `${A},${B}` };
+      assert.deepEqual((await configFrom(old)).allowedRoots, [A], 'earlier projects in MCP_ALLOWED_ROOTS grant nothing');
+      assert.deepEqual((await configFrom({ ...old, MCP_EXTRA_ROOTS: C })).allowedRoots, [A, C]);
+      assert.deepEqual((await configFrom({ MCP_ALLOWED_ROOTS: `${A};${B}` })).allowedRoots, [A, B], 'set-ups without an open project');
+      assert.throws(() => assertUsableProject({ activeProject: A, allowedRoots: [A] }), /does not exist/);
+    });
 
-        const cfg = loadConfig(['--env-file', tmpEnv]);
-        assert.equal(cfg.port, 9234);
-        assert.equal(cfg.apiKey, 'abc-api-key');
-        assert.equal(cfg.shellEnabled, false);
-        assert.equal(cfg.activeProject, winRoot1);
-        assert.ok(cfg.allowedRoots.some((r) => r.includes('TestUser') && r.includes('Projects')), `Got allowedRoots: ${JSON.stringify(cfg.allowedRoots)}`);
-        assert.ok(cfg.allowedRoots.some((r) => r.includes('Dev') && r.includes('MyApp')), `Got allowedRoots: ${JSON.stringify(cfg.allowedRoots)}`);
-        assert.ok(cfg.deniedPaths.some((d) => d.includes('TestUser') && d.includes('.ssh')), `Got deniedPaths: ${JSON.stringify(cfg.deniedPaths)}`);
-        // Ensure backslashes were not turned into escaped characters
-        assert.ok(
-          cfg.allowedRoots.every((r) => !/[\t\r\n\b\f]/.test(r)),
-          `Unexpected control character in allowedRoots: ${JSON.stringify(cfg.allowedRoots)}`
-        );
-      });
+    await runTest('.env values keep Windows backslashes and folder names with commas', async () => {
+      const win = 'C:\\Users\\TestUser\\Projects';
+      const cfg = await configFrom({ MCP_ACTIVE_PROJECT: win, MCP_DENY_PATHS: `${win}\\.ssh` });
+      assert.ok(cfg.activeProject.endsWith(win), cfg.activeProject);
+      assert.ok(cfg.deniedPaths.some((d) => d.endsWith(`${win}\\.ssh`)));
+      if (IS_WIN) assert.deepEqual(cfg.allowedRoots, [win]);
+      for (const list of [['/x/a', '/x/b'], ['/x/C,C++,C#'], ['/x/a;b', '/x/c'], []]) {
+        assert.deepEqual(splitPathList(joinPathList(list)), list);
+      }
     });
 
     await runTest('CLI flags override .env values', async () => {
-      await withIsolatedEnv(() => {
-        const cfgOverride = loadConfig([
-          '--env-file', tmpEnv,
-          '--port', '9999',
-          '--enable-shell',
-          '--stdio',
-        ]);
-        assert.equal(cfgOverride.port, 9999);
-        assert.equal(cfgOverride.shellEnabled, true);
-        assert.equal(cfgOverride.transport, 'stdio');
+      const cfg = await configFrom({ PORT: 9234, MCP_ENABLE_SHELL: 'false' }, '--port', '9999', '--enable-shell', '--stdio');
+      assert.deepEqual([cfg.port, cfg.shellEnabled, cfg.transport], [9999, true, 'stdio']);
+      assert.equal((await configFrom({ MCP_ENABLE_SHELL: 'true' }, '--disable-shell')).shellEnabled, false);
+    });
 
-        const cfgOverrideDisable = loadConfig([
-          '--env-file', path.join(tmpBase, 'does-not-exist.env'),
-          '--disable-shell',
-          '--no-auth',
-        ]);
-        assert.equal(cfgOverrideDisable.shellEnabled, false);
-        assert.equal(cfgOverrideDisable.noAuth, true);
-        assert.equal(cfgOverrideDisable.apiKey, '');
+    await runTest('HTTP refuses other hosts, missing sign-in and the sample key', async () => {
+      const refused = (entries, ...args) =>
+        assert.rejects(async () => configFrom(entries, ...args), (err) => err.code === 'INVALID_CONFIG', JSON.stringify([entries, args]));
+      for (const host of ['0.0.0.0', '192.168.1.5', '::', 'example.com', '127.0.0.1.example.com']) await refused({ MCP_HOST: host });
+      await refused({}, '--host', '0.0.0.0');
+      await refused({}, '--no-auth');
+      await refused({ MCP_NO_AUTH: 'true' });
+      await refused({ MCP_API_KEY: '' });
+      const sample = fs.readFileSync(path.join(ROOT_DIR, '.env.example'), 'utf8').match(/^MCP_API_KEY=(.+)$/m)[1].trim();
+      await refused({ MCP_API_KEY: sample });
+      for (const host of ['127.0.0.1', '127.0.0.2', '::1', 'localhost']) assert.equal((await configFrom({ MCP_HOST: host })).host, host);
+      assert.equal((await configFrom({ MCP_API_KEY: '' }, '--stdio')).transport, 'stdio', 'stdio needs no key');
+    });
+
+    await runTest('a running server follows .env, and stops working when it becomes unusable', async () => {
+      const { createRuntime } = await importModule('src/runtime.mjs');
+      const project = path.join(tmpBase, 'runtime-project');
+      fs.mkdirSync(project, { recursive: true });
+      const base = { MCP_API_KEY: 'k', PORT: 9000, MCP_ACTIVE_PROJECT: project };
+      writeEnvFile(tmpEnv, base);
+      await withIsolatedEnv(() => {
+        const runtime = createRuntime(['--env-file', tmpEnv]);
+        assert.equal(runtime.refresh(), null);
+        writeEnvFile(tmpEnv, { ...base, PORT: 9001, MCP_ACTIVE_PROJECT: tmpRoot, MCP_ENABLE_SHELL: 'true' });
+        assert.equal(runtime.refresh(), null);
+        assert.deepEqual([runtime.live.config.activeProject, runtime.live.config.shellEnabled], [tmpRoot, true]);
+        assert.equal(runtime.config.port, 9000, 'the port stays what it was at start-up');
+        assert.throws(() => runtime.live.sandbox.assertAllowedPath(path.join(project, 'x')), (err) => err.code === 'PATH_OUTSIDE_ROOTS');
+        fs.rmSync(tmpEnv);
+        assert.match(runtime.refresh(), /MCP_API_KEY/);
+        writeEnvFile(tmpEnv, { MCP_API_KEY: 'k' });
+        assert.match(runtime.refresh(), /No project folder/);
+        writeEnvFile(tmpEnv, base);
+        assert.equal(runtime.refresh(), null);
       });
     });
 
@@ -528,6 +557,23 @@ async function main() {
       );
     });
 
+    await runTest('blocks the app data and copies of .env, even inside the project', () => {
+      const app = path.join(tmpBase, 'app-as-project');
+      fs.mkdirSync(path.join(app, 'data'), { recursive: true });
+      fs.mkdirSync(path.join(app, 'src'));
+      fs.writeFileSync(path.join(app, 'data', 'hub.json'), '{}');
+      const sb = createSandbox({
+        allowedRoots: [app], deniedPaths: [], envFile: path.join(app, '.env'), dataDir: path.join(app, 'data'),
+      });
+      for (const rel of ['data/hub.json', 'data/HANDOFF.md', 'data/new.txt', '.env', '.env.backup.2026-12-23T00-00-00-000Z']) {
+        assert.throws(() => sb.assertAllowedPath(path.join(app, rel)), (err) => err.code === 'PATH_DENIED', rel);
+      }
+      sb.assertAllowedPath(path.join(app, 'src', 'x.js'));
+      sb.assertAllowedPath(path.join(app, '.env.example'));
+      assert.equal(sb.containsDenied(app), true, 'deleting or moving the folder would take the data with it');
+      assert.equal(sb.containsDenied(path.join(app, 'src')), false);
+    });
+
     // -----------------------------------------------------------------------
     // 3. Audit tests
     // -----------------------------------------------------------------------
@@ -559,11 +605,47 @@ async function main() {
       assert.ok(names.includes('tool_b') && names.includes('tool_c'), `Expected latest 2 events, got: ${JSON.stringify(names)}`);
     });
 
+    await runTest('keeps metadata only, unless details are turned on', () => {
+      const dir = path.join(tmpBase, 'audit-detail');
+      let detail = false;
+      const audit = createAuditLogger(dir, { detail: () => detail });
+      const event = {
+        tool: 'handoff_task',
+        args: { title: 'SECRET_TITLE', summaryDone: 'SECRET_SUMMARY', path: '/x/a.txt', toAi: 'claude', id: 4, password: 'pw' },
+        ok: false,
+        durationMs: 3,
+        error: Object.assign(new Error('Bad pattern SECRET_QUERY'), { code: 'INVALID_REGEX', auditMessage: 'Bad pattern' }),
+      };
+      audit.logEvent(event);
+      const [entry] = audit.readRecent(1);
+      assert.ok(!JSON.stringify(entry).includes('SECRET'), JSON.stringify(entry));
+      assert.deepEqual([entry.args.path, entry.args.toAi, entry.args.id], ['/x/a.txt', 'claude', 4]);
+      assert.equal(entry.args.title, '[hidden: 12 chars]');
+      assert.equal(entry.error, '[INVALID_REGEX] Bad pattern');
+      detail = true;
+      audit.logEvent(event);
+      const [full] = audit.readRecent(1);
+      assert.equal(full.args.summaryDone, 'SECRET_SUMMARY');
+      assert.equal(full.args.password, '[REDACTED]', 'keys and passwords are never written');
+    });
+
+    await runTest('rotates large logs and still reads the newest entries', () => {
+      const dir = path.join(tmpBase, 'audit-rotate');
+      const audit = createAuditLogger(dir, { maxBytes: 2000 });
+      for (let i = 1; i <= 120; i += 1) audit.logEvent({ tool: `t${i}`, ok: true, durationMs: 1 });
+      const files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort();
+      assert.deepEqual(files, ['audit.1.jsonl', 'audit.2.jsonl', 'audit.3.jsonl', 'audit.jsonl'].filter((f) => files.includes(f)));
+      assert.ok(files.includes('audit.3.jsonl') && files.length <= 4);
+      for (const f of files) assert.ok(fs.statSync(path.join(dir, f)).size < 2300, f);
+      assert.deepEqual(audit.readRecent(15).map((e) => e.tool), Array.from({ length: 15 }, (_, i) => `t${120 - i}`));
+    });
+
     // -----------------------------------------------------------------------
     // 4. Hub Store tests
     // -----------------------------------------------------------------------
     console.log('\n[4/8] Hub Store (src/hub-store.mjs)');
-    const { createHubStore } = await importModule('src/hub-store.mjs');
+    const { createHubStore, parseHubJson, renderHandoffMarkdown } = await importModule('src/hub-store.mjs');
+    const readHub = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'hub.json'), 'utf8'));
 
     await runTest('full 3-AI handoff chain, notes, hub.json, and HANDOFF.md', () => {
       const store = createHubStore(tmpHubData);
@@ -643,7 +725,7 @@ async function main() {
       assert.deepEqual(snap.checkpoints, []);
     });
 
-    await runTest('saveCheckpoint, getLatestCheckpoint, trimming (>50), legacy hub.json compat, and HANDOFF.md top section', () => {
+    await runTest('checkpoints: exact project match, 50 per project, old hub.json, HANDOFF.md', () => {
       const cpDataDir = path.join(tmpBase, 'hub-checkpoints');
       fs.mkdirSync(cpDataDir, { recursive: true });
       // Seed legacy hub.json without checkpoints field
@@ -695,18 +777,14 @@ async function main() {
       assert.equal(alphaMatch.id, cp1.id);
       assert.equal(alphaMatch.summary, 'Implemented auth skeleton');
 
-      // Non-matching projectDir falls back to newest overall
-      const fallbackMatch = store.getLatestCheckpoint('C:\\Projects\\DoesNotExist');
-      assert.equal(fallbackMatch.id, cp2.id);
+      // Another project's checkpoint is never handed out instead
+      assert.equal(store.getLatestCheckpoint('C:\\Projects\\DoesNotExist'), null);
+      assert.equal(store.getLatestCheckpoint('C:\\Projects\\Alpha2'), null);
 
       // No projectDir returns newest overall
       assert.equal(store.getLatestCheckpoint().id, cp2.id);
 
-      // HANDOFF.md puts Latest Checkpoint prominently before Project Brief
       const md = fs.readFileSync(path.join(cpDataDir, 'HANDOFF.md'), 'utf-8');
-      const cpIdx = md.indexOf('## Latest Checkpoint');
-      const briefIdx = md.indexOf('## Project Brief');
-      assert.ok(cpIdx !== -1 && briefIdx !== -1 && cpIdx < briefIdx, 'Latest Checkpoint must appear before Project Brief in HANDOFF.md');
       assert.ok(md.includes('Styled main panel'));
       assert.ok(md.includes('No external CDNs'));
       assert.ok(md.includes('Wire refresh button'));
@@ -719,10 +797,9 @@ async function main() {
           summary: `Checkpoint #${i}`,
         });
       }
-      const persisted = JSON.parse(fs.readFileSync(path.join(cpDataDir, 'hub.json'), 'utf-8'));
-      assert.equal(persisted.checkpoints.length, 50, 'hub.json must retain latest 50 checkpoints');
-      assert.equal(persisted.checkpoints[0].summary, 'Checkpoint #5');
-      assert.equal(persisted.checkpoints[49].summary, 'Checkpoint #54');
+      const kept = readHub(cpDataDir).checkpoints.map((c) => c.summary);
+      assert.deepEqual(kept.slice(0, 2), ['Implemented auth skeleton', 'Styled main panel'], 'a busy project does not push out others');
+      assert.deepEqual([kept.length, kept[2], kept.at(-1)], [52, 'Checkpoint #5', 'Checkpoint #54']);
 
       const snap = store.getSnapshot();
       assert.equal(snap.latestCheckpoint.summary, 'Checkpoint #54');
@@ -730,6 +807,103 @@ async function main() {
       assert.equal(snap.checkpoints[0].summary, 'Checkpoint #54');
       assert.equal(snap.checkpoints[19].summary, 'Checkpoint #35');
       assert.ok(!/token/i.test(JSON.stringify(snap.latestCheckpoint)), 'checkpoint must not contain token estimation fields');
+    });
+
+    await runTest('projects keep their own tasks, notes and briefs; sharing is a choice', () => {
+      const store = createHubStore(path.join(tmpBase, 'hub-projects'));
+      const [A, B] = ['C:\\Work\\A', 'C:\\Work\\B'];
+      const task = store.createTask({ title: 'of A', toAi: 'claude', projectDir: A });
+      store.saveNote('api', 'of A', 'claude', { projectDir: A });
+      store.setBrief({ title: 'A', projectDir: A });
+      const b = store.getSnapshot({ projectDir: B });
+      assert.deepEqual([b.tasks, b.notes, b.checkpoints, b.brief.title], [[], [], [], '']);
+      assert.equal(store.getNote('api', { projectDir: B }), null);
+      assert.throws(() => store.claimTask(task.id, 'x', { projectDir: B }), (err) => err.code === 'TASK_OTHER_PROJECT');
+      assert.equal(store.claimTask(task.id, 'x', { projectDir: 'c:/work/a/' }).status, 'in_progress');
+
+      store.saveNote('api', 'of B', 'claude', { projectDir: B });
+      assert.equal(store.getNote('api', { projectDir: A }).content, 'of A');
+      store.saveNote('style', 'for all', 'claude', { projectDir: A, shared: true });
+      assert.equal(store.getNote('style', { projectDir: B }).content, 'for all');
+    });
+
+    await runTest('a damaged or vanished hub.json is reported and never replaced', () => {
+      const dir = path.join(tmpBase, 'hub-damaged');
+      const store = createHubStore(dir);
+      store.createTask({ title: 'keep me', toAi: 'claude' });
+      const file = path.join(dir, 'hub.json');
+      const invalid = (err) => err.code === 'HUB_DATA_INVALID';
+      for (const damage of ['{"tasks": [', '', '[]', 'null', '{"tasks": {}}', '{"tasks": [{"id": "x"}]}', '{"notes": []}']) {
+        fs.writeFileSync(file, damage);
+        assert.throws(() => store.getSnapshot(), invalid, damage);
+        assert.throws(() => store.createTask({ title: 'x', toAi: 'y' }), invalid, damage);
+        assert.equal(fs.readFileSync(file, 'utf8'), damage);
+      }
+      fs.rmSync(file);
+      assert.throws(() => store.createTask({ title: 'x', toAi: 'y' }), invalid);
+      assert.equal(fs.existsSync(file), false);
+      assert.match(fs.readFileSync(`${file}.bak`, 'utf8'), /keep me/, 'the last good copy is still there');
+    });
+
+    await runTest('history of v1.0.0 is backed up and kept word for word', () => {
+      const dir = path.join(tmpBase, 'hub-v1');
+      fs.mkdirSync(dir);
+      const v1 = fs.readFileSync(path.join(FIXTURES, 'hub-v1.0.0.json'), 'utf8');
+      fs.writeFileSync(path.join(dir, 'hub.json'), v1);
+      const store = createHubStore(dir);
+      const [backup] = fs.readdirSync(path.join(dir, 'backups'));
+      assert.equal(fs.readFileSync(path.join(dir, 'backups', backup, 'hub.json'), 'utf8'), v1);
+      const [before, after] = [JSON.parse(v1), readHub(dir)];
+      const withoutProject = ({ projectDir, ...rest }) => rest;
+      assert.deepEqual(after.brief, before.brief);
+      assert.deepEqual(after.tasks.map(withoutProject), before.tasks);
+      assert.deepEqual(after.checkpoints, before.checkpoints);
+      assert.deepEqual(Object.values(after.notes).map(withoutProject), Object.values(before.notes));
+      assert.equal(after.nextTaskId, before.nextTaskId);
+
+      assert.deepEqual(store.getSnapshot({ projectDir: 'C:\\Work\\A' }).unassigned, { tasks: 2, checkpoints: 1, notes: 1, brief: 1 });
+      assert.throws(() => store.claimTask(2, 'x', { projectDir: 'C:\\Work\\A' }), (err) => err.code === 'TASK_UNASSIGNED');
+      createHubStore(dir);
+      assert.equal(fs.readdirSync(path.join(dir, 'backups')).length, 1);
+    });
+
+    await runTest('separate processes write at the same time without losing anything', async () => {
+      const dir = path.join(tmpBase, 'hub-processes');
+      const code = `
+        const { createHubStore } = await import(process.argv[1]);
+        const store = createHubStore(process.argv[2]);
+        for (let i = 0; i < 25; i += 1) store.createTask({ title: process.argv[3] + '-' + i, toAi: 'claude' });`;
+      const module = pathToFileURL(path.join(ROOT_DIR, 'src', 'hub-store.mjs')).href;
+      const codes = await Promise.all(['a', 'b', 'c', 'd'].map((name) => runInProcess(code, module, dir, name)));
+      assert.deepEqual(codes, [0, 0, 0, 0]);
+      const { tasks } = readHub(dir);
+      assert.equal(new Set(tasks.map((t) => t.title)).size, 100);
+      assert.deepEqual(tasks.map((t) => t.id), Array.from({ length: 100 }, (_, i) => i + 1));
+    });
+
+    await runTest('a process that dies while holding the lock does not block the others', async () => {
+      const dir = path.join(tmpBase, 'hub-dead-lock');
+      const store = createHubStore(dir);
+      const code = `
+        const { withFileLock } = await import(process.argv[1]);
+        withFileLock(process.argv[2], () => process.kill(process.pid, 'SIGKILL'));`;
+      const module = pathToFileURL(path.join(ROOT_DIR, 'src', 'storage.mjs')).href;
+      assert.notEqual(await runInProcess(code, module, path.join(dir, 'hub.lock')), 0);
+      const started = Date.now();
+      store.createTask({ title: 'after the crash', toAi: 'claude' });
+      assert.ok(Date.now() - started < 3000, 'the lock was released');
+    });
+
+    await runTest('project names and HANDOFF.md follow the rules shared with the desktop app', async () => {
+      const { cleanProjectDir, projectKey } = await importModule('src/project-scope.mjs');
+      const cases = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'project-keys.json'), 'utf8'));
+      for (const { input, clean, key, platform } of cases) {
+        if (platform === 'posix' && IS_WIN) continue;
+        assert.deepEqual([cleanProjectDir(input), projectKey(input)], [clean, key], input);
+      }
+      const read = (name) => fs.readFileSync(path.join(FIXTURES, name), 'utf8').replace(/\r\n/g, '\n');
+      const state = parseHubJson(read('handoff-state.json'));
+      assert.equal(renderHandoffMarkdown(state, '2026-12-23T00:00:00.000Z'), read('handoff-expected.md'));
     });
 
     // -----------------------------------------------------------------------
@@ -744,16 +918,37 @@ async function main() {
       MCP_API_KEY: apiKey,
       MCP_NO_AUTH: 'false',
       MCP_ALLOWED_ROOTS: tmpRoot,
-      MCP_DENY_PATHS: tmpDeniedInsideRoot,
+      MCP_DENY_PATHS: `${tmpDeniedInsideRoot},${path.join(tmpDeniedParent, 'private')}`,
       MCP_DATA_DIR: tmpData,
       MCP_ENABLE_SHELL: 'true',
+      MCP_SHELL_ENV_ALLOW: 'VERIFY_ALLOWED',
       MCP_COMMAND_TIMEOUT: '15000',
       MCP_MAX_OUTPUT: '1048576',
     });
 
+    await runTest('the server does not start without a usable project folder', async () => {
+      const envFile = path.join(tmpBase, 'no-project.env');
+      const start = async (entries) => {
+        writeEnvFile(envFile, { MCP_API_KEY: apiKey, PORT: port1, MCP_DATA_DIR: tmpData, ...entries });
+        const { child, getLogs } = startServerProcess({ envFile });
+        runningChildren.push(child);
+        const [code] = await once(child, 'exit');
+        return [code, getLogs()];
+      };
+      for (const [entries, reason] of [
+        [{}, /No project folder is set/],
+        [{ MCP_ACTIVE_PROJECT: path.join(tmpBase, 'gone') }, /does not exist/],
+        [{ MCP_ACTIVE_PROJECT: tmpRoot, MCP_HOST: '0.0.0.0' }, /never listens on the network/],
+      ]) {
+        const [code, logs] = await start(entries);
+        assert.equal(code, 1);
+        assert.match(logs, reason);
+      }
+    });
+
     const srv1 = startServerProcess({
       envFile: tmpSecretEnv,
-      extraEnv: { [dummySecretEnvName]: dummySecretEnvVal },
+      extraEnv: { [dummySecretEnvName]: dummySecretEnvVal, VERIFY_ALLOWED: 'allowed-value' },
     });
     runningChildren.push(srv1.child);
     await waitForHealth(port1, srv1.child, srv1.getLogs);
@@ -1004,6 +1199,31 @@ async function main() {
       assert.equal(writeOutsideRes.isError, true, 'Writing outside root should fail');
     });
 
+    await runTest('commands do not inherit keys and tokens from the environment', async () => {
+      fs.writeFileSync(path.join(tmpRoot, 'print-env.mjs'), 'console.log(JSON.stringify(process.env));');
+      const res = await callTool(bearerCtx, 'run_command', {
+        command: 'node print-env.mjs',
+        cwd: tmpRoot,
+        ...(IS_WIN ? { shell: 'cmd' } : {}),
+      });
+      assert.ok(!res.isError, extractText(res));
+      const out = extractText(res);
+      assert.ok(!out.includes(dummySecretEnvVal), 'a variable of the session reached the command');
+      assert.ok(out.includes('allowed-value'), 'names in MCP_SHELL_ENV_ALLOW are passed on');
+    });
+
+    await runTest('a folder that holds a blocked path cannot be deleted or moved', async () => {
+      for (const [tool, args] of [
+        ['delete', { path: tmpDeniedParent, recursive: true }],
+        ['move', { source: tmpDeniedParent, destination: path.join(tmpRoot, 'elsewhere') }],
+      ]) {
+        const res = await callTool(bearerCtx, tool, args);
+        assert.equal(res.isError, true, tool);
+        assert.match(extractText(res), /PATH_DENIED/);
+      }
+      assert.ok(fs.existsSync(path.join(tmpDeniedParent, 'private', 'x.txt')));
+    });
+
     await runTest('Shell enabled: run_command works in root, blocks outside cwd, get_platform_info leaks no secrets', async () => {
       const okRes = await callTool(bearerCtx, 'run_command', {
         command: `node -e "console.log('MCP_SHELL_OK')"`,
@@ -1065,31 +1285,30 @@ async function main() {
     // -----------------------------------------------------------------------
     console.log('\n[7/8] Dashboard Security & Content');
 
-    await runTest('GET /dashboard returns 200 HTML with brief & task titles', async () => {
+    await runTest('GET /dashboard returns the page without any data in it', async () => {
       const res = await httpRequest({ port: port1, reqPath: '/dashboard' });
       assert.equal(res.status, 200);
       assert.match(String(res.headers['content-type'] || ''), /text\/html/i);
-      assert.ok(res.body.includes('<!DOCTYPE html') || res.body.includes('<html'));
-      // Dashboard renders via /api/dashboard client-side JS or SSR
-      assert.ok(
-        res.body.includes('MCP E2E Brief Title') || res.body.includes('/api/dashboard'),
-        'Expected dashboard HTML to include brief title or fetch /api/dashboard'
-      );
+      assert.ok(!res.body.includes('MCP E2E Brief Title') && !res.body.includes(apiKey));
     });
 
-    await runTest('GET /api/dashboard returns tasks & audit without leaking secrets', async () => {
-      const res = await httpRequest({ port: port1, reqPath: '/api/dashboard' });
+    await runTest('GET /api/dashboard needs a session, which needs the key', async () => {
+      const signIn = (headers) => httpRequest({ port: port1, method: 'POST', reqPath: '/api/dashboard/session', headers, body: {} });
+      assert.equal((await httpRequest({ port: port1, reqPath: '/api/dashboard' })).status, 401);
+      assert.equal((await signIn({})).status, 401);
+      assert.equal((await signIn({ Authorization: 'Bearer wrong' })).status, 401);
+      const { session } = JSON.parse((await signIn({ Authorization: `Bearer ${apiKey}` })).body);
+      const headers = { 'X-Dashboard-Session': session };
+
+      const res = await httpRequest({ port: port1, reqPath: '/api/dashboard', headers });
       assert.equal(res.status, 200);
-      assert.match(String(res.headers['content-type'] || ''), /application\/json/i);
       const data = JSON.parse(res.body);
-      assert.equal(data.brief?.title, 'MCP E2E Brief Title');
-      assert.ok(Array.isArray(data.tasks) && data.tasks.some((t) => t.title === 'Build E2E endpoint'));
-      assert.ok(Array.isArray(data.audit) && data.audit.length > 0);
-      assert.ok(!res.body.includes(apiKey), '/api/dashboard leaked apiKey value');
-      assert.equal('apiKey' in data, false);
-      if (data.meta) {
-        assert.equal('apiKey' in data.meta, false);
-      }
+      assert.ok(data.tasks.some((t) => t.title === 'Build E2E endpoint'));
+      assert.ok(data.audit.length > 0);
+      assert.ok(!res.body.includes(apiKey), '/api/dashboard leaked the key');
+
+      assert.equal((await httpRequest({ port: port1, method: 'DELETE', reqPath: '/api/dashboard/session', headers })).status, 200);
+      assert.equal((await httpRequest({ port: port1, reqPath: '/api/dashboard', headers })).status, 401, 'signed out');
     });
 
     await runTest('Spoofed forwarding headers are rejected with 403 on /dashboard and /api/dashboard', async () => {
@@ -1123,6 +1342,34 @@ async function main() {
         timeout: 10000,
       });
       assert.equal(res.status, 0, `launcher --help exited ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    });
+
+    await runTest('launcher set-up asks for a project instead of opening the home folder', () => {
+      const copy = path.join(tmpBase, 'launcher-copy');
+      fs.mkdirSync(copy);
+      copyFolder(path.join(ROOT_DIR, 'src'), path.join(copy, 'src'));
+      fs.copyFileSync(path.join(ROOT_DIR, 'package.json'), path.join(copy, 'package.json'));
+      const setUp = (...args) =>
+        spawnSync(process.execPath, [path.join(copy, 'src', 'launcher.mjs'), '--setup-only', '--yes', ...args], {
+          cwd: copy, env: cleanParentEnv(), encoding: 'utf-8', timeout: 20000,
+        });
+      const envFile = path.join(copy, '.env');
+      assert.notEqual(setUp().status, 0);
+      assert.equal(fs.existsSync(envFile), false);
+
+      const done = setUp('--project', tmpRoot);
+      assert.equal(done.status, 0, `${done.stdout}\n${done.stderr}`);
+      return withIsolatedEnv(() => {
+        const cfg = loadConfig(['--env-file', envFile]);
+        assert.deepEqual([cfg.activeProject, cfg.allowedRoots, cfg.shellEnabled], [tmpRoot, [tmpRoot], false]);
+        assert.ok(cfg.apiKey.length >= 32);
+
+        // Settings of v1.0.0: earlier projects and the shell that was on without asking are dropped.
+        writeEnvFile(envFile, { MCP_API_KEY: 'keep-me', MCP_ACTIVE_PROJECT: tmpRoot, MCP_ALLOWED_ROOTS: `${tmpRoot},${tmpOutside}`, MCP_ENABLE_SHELL: 'true' });
+        assert.equal(setUp().status, 0);
+        const upgraded = loadConfig(['--env-file', envFile]);
+        assert.deepEqual([upgraded.allowedRoots, upgraded.shellEnabled, upgraded.apiKey], [[tmpRoot], false, 'keep-me']);
+      });
     });
 
     await runTest('src/launcher.mjs has zero tunnel/url-key leftovers', () => {

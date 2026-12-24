@@ -44,21 +44,6 @@ function toErrorResult(err) {
   };
 }
 
-function summarizeArgsForAudit(args) {
-  if (!args || typeof args !== 'object') return args;
-  const out = {};
-  for (const [k, v] of Object.entries(args)) {
-    if (typeof v === 'string' && v.length > 500 && (k === 'content' || k === 'replacement' || k === 'target')) {
-      out[k] = `${v.slice(0, 200)}... [${v.length} chars]`;
-    } else if (Array.isArray(v) && v.length > 50) {
-      out[k] = `[Array(${v.length})]`;
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
 function globToRegExp(glob, caseSensitive = !IS_WIN) {
   let re = '';
   let i = 0;
@@ -280,7 +265,7 @@ function computeUnifiedDiff(labelA, textA, labelB, textB, contextLines = 3) {
 }
 
 export function registerFsTools(server, { sandbox, audit, config }) {
-  const maxOutput = Number(config?.maxOutput) || 1048576;
+  const getMaxOutput = () => Number(config?.maxOutput) || 1048576;
 
   function safeResolveChild(childPath) {
     try {
@@ -299,23 +284,10 @@ export function registerFsTools(server, { sandbox, audit, config }) {
       const start = Date.now();
       try {
         const result = await handler(args ?? {});
-        audit?.logEvent?.({
-          tool: name,
-          args: summarizeArgsForAudit(args),
-          ok: !result?.isError,
-          durationMs: Date.now() - start,
-          error: result?.isError ? (result.content?.[0]?.text ?? 'error') : null,
-        });
+        audit?.logEvent?.({ tool: name, args, ok: true, durationMs: Date.now() - start });
         return result;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        audit?.logEvent?.({
-          tool: name,
-          args: summarizeArgsForAudit(args),
-          ok: false,
-          durationMs: Date.now() - start,
-          error: msg,
-        });
+        audit?.logEvent?.({ tool: name, args, ok: false, durationMs: Date.now() - start, error: err });
         return toErrorResult(err);
       }
     });
@@ -480,7 +452,7 @@ export function registerFsTools(server, { sandbox, audit, config }) {
         }
       }
 
-      const { text } = truncateText(content, maxOutput);
+      const { text } = truncateText(content, getMaxOutput());
       return toTextResult(text);
     }
   );
@@ -503,7 +475,7 @@ export function registerFsTools(server, { sandbox, audit, config }) {
             throw Object.assign(new Error(`Not a regular file: ${resolved}`), { code: 'EISDIR' });
           }
           const raw = await fs.readFile(resolved, 'utf-8');
-          const remaining = Math.max(0, maxOutput - totalChars);
+          const remaining = Math.max(0, getMaxOutput() - totalChars);
           if (remaining === 0) {
             results.push({ path: resolved, ok: false, error: 'Skipped: combined maxOutput limit reached' });
             continue;
@@ -743,6 +715,9 @@ export function registerFsTools(server, { sandbox, audit, config }) {
       if (isSameOrParentOfRoot(src, sandbox.allowedRoots)) {
         throw Object.assign(new Error(`Refusing to move allowed root or its ancestor: ${src}`), { code: 'PATH_PROTECTED' });
       }
+      if (sandbox.containsDenied(src) || sandbox.containsDenied(dst)) {
+        throw Object.assign(new Error(`Refusing to move a folder that contains a blocked path: ${src}`), { code: 'PATH_DENIED' });
+      }
 
       let dstExists = false;
       try {
@@ -798,6 +773,9 @@ export function registerFsTools(server, { sandbox, audit, config }) {
           new Error(`Refusing to delete allowed root or its ancestor: ${resolved}`),
           { code: 'ROOT_DELETE_FORBIDDEN' }
         );
+      }
+      if (sandbox.containsDenied(resolved)) {
+        throw Object.assign(new Error(`Refusing to delete a folder that contains a blocked path: ${resolved}`), { code: 'PATH_DENIED' });
       }
       await fs.rm(resolved, { recursive, force: false });
       return toTextResult({ path: resolved, recursive, deleted: true });
@@ -904,7 +882,10 @@ export function registerFsTools(server, { sandbox, audit, config }) {
         try {
           matcher = new RegExp(query, caseSensitive ? '' : 'i');
         } catch (err) {
-          throw Object.assign(new Error(`Invalid regex pattern: ${err.message}`), { code: 'INVALID_REGEX' });
+          throw Object.assign(new Error(`Invalid regex pattern: ${err.message}`), {
+            code: 'INVALID_REGEX',
+            auditMessage: 'Invalid regex pattern',
+          });
         }
       }
       const needle = !isRegex ? (caseSensitive ? query : query.toLowerCase()) : null;
@@ -1040,7 +1021,7 @@ export function registerFsTools(server, { sandbox, audit, config }) {
         throw Object.assign(new Error('Cannot diff binary files.'), { code: 'BINARY_FILE' });
       }
       const result = computeUnifiedDiff(resolvedA, bufA.toString('utf-8'), resolvedB, bufB.toString('utf-8'));
-      const { text, truncated } = truncateText(result.diff, maxOutput);
+      const { text, truncated } = truncateText(result.diff, getMaxOutput());
       return toTextResult({
         pathA: resolvedA,
         pathB: resolvedB,

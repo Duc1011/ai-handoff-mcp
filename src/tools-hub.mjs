@@ -1,85 +1,100 @@
+import fs from 'node:fs';
 import { z } from 'zod';
+import { compareActiveTasks, TASK_STATUSES } from './hub-store.mjs';
+import { cleanProjectDir, isSameOrInside } from './project-scope.mjs';
 
-const PRIORITY_ENUM = z.enum(['low', 'normal', 'high', 'urgent']);
-const TASK_ID_SCHEMA = z.union([z.number().int().positive(), z.string().min(1)]);
+const PRIORITY = z.enum(['low', 'normal', 'high', 'urgent']);
+const TASK_ID = z
+  .union([z.number().int().positive(), z.string().min(1)])
+  .describe('Task ID (e.g. 1, "1", or "task-1")');
+const STATUS_FILTER = z.enum(['active', ...TASK_STATUSES, 'all']);
+const TEXT_LIST = z.union([z.array(z.string()), z.string()]).optional();
+const PROJECT_DIR = z
+  .string()
+  .optional()
+  .describe('Full path of the project folder. Defaults to the project open in the desktop app.');
 
-const PRIORITY_RANK = {
-  urgent: 4,
-  high: 3,
-  normal: 2,
-  low: 1,
-};
+/**
+ * Decide which project a call is about. History follows folder access: a project whose folder this
+ * server may not open is refused, so one project's notes never reach another project's AI.
+ */
+export function resolveProject(requested, { activeProject, allowedRoots }) {
+  const wanted = cleanProjectDir(requested);
+  if (!wanted) {
+    const only = activeProject || (allowedRoots.length === 1 ? allowedRoots[0] : '');
+    if (only) return only;
+    throw Object.assign(new Error('No project is open. Pass projectDir with the full path of the project folder.'), {
+      code: 'PROJECT_REQUIRED',
+    });
+  }
 
-function jsonText(payload) {
-  return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-  };
+  let real = wanted;
+  try {
+    real = cleanProjectDir(fs.realpathSync.native(wanted));
+  } catch {
+    // The folder does not exist here; compare the path as written.
+  }
+  // Vietnamese folder names can arrive composed or decomposed; both mean the same folder.
+  const inside = (child, parent) =>
+    isSameOrInside(child, parent) || isSameOrInside(child.normalize('NFC'), parent.normalize('NFC'));
+  const reachable = (root) => inside(wanted, root) || inside(real, root);
+
+  if (activeProject && reachable(activeProject)) return activeProject;
+  if (allowedRoots.some(reachable)) return real;
+  throw Object.assign(
+    new Error(
+      `"${wanted}" is not open in AI Handoff MCP${activeProject ? ` (the open project is "${activeProject}")` : ''}. ` +
+        'Ask the user to open that project first.',
+    ),
+    { code: 'PROJECT_NOT_OPEN' },
+  );
 }
 
 /**
  * Register all 13 AI Handoff Hub MCP tools on an McpServer instance.
  *
- * @param {import('@modelcontextprotocol/sdk/server/mcp.js').McpServer} server
- * @param {{ hubStore: ReturnType<import('./hub-store.mjs').createHubStore>, audit?: { logEvent: Function } }} deps
+ * @param {{ tool: Function }} server
+ * @param {{ hubStore: ReturnType<import('./hub-store.mjs').createHubStore>, audit?: { logEvent: Function }, config: object }} deps
  */
-export function registerHubTools(server, { hubStore, audit }) {
-  function runWithAudit(toolName, args, fn) {
-    const start = Date.now();
-    try {
-      const result = fn();
-      audit?.logEvent?.({
-        tool: toolName,
-        args,
-        ok: true,
-        durationMs: Date.now() - start,
-        error: null,
-      });
-      return jsonText(result);
-    } catch (err) {
-      const message = err?.message || String(err);
-      audit?.logEvent?.({
-        tool: toolName,
-        args,
-        ok: false,
-        durationMs: Date.now() - start,
-        error: message,
-      });
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              { error: message, code: err?.code || 'HUB_ERROR' },
-              null,
-              2,
-            ),
-          },
-        ],
-      };
-    }
+export function registerHubTools(server, { hubStore, audit, config }) {
+  /** Every hub tool is about one project; `handler` receives the arguments and that project's path. */
+  function hubTool(name, description, schema, handler) {
+    server.tool(name, description, { ...schema, projectDir: PROJECT_DIR }, async (args) => {
+      const start = Date.now();
+      const log = (ok, error) =>
+        audit?.logEvent?.({ tool: name, args, ok, durationMs: Date.now() - start, error });
+      try {
+        const result = handler(args, resolveProject(args.projectDir, config));
+        log(true, null);
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      } catch (err) {
+        log(false, err);
+        const payload = { error: err?.message || String(err), code: err?.code || 'HUB_ERROR' };
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
+      }
+    });
   }
 
-  server.tool(
+  hubTool(
     'set_project_brief',
-    'Set or update the shared project brief (title, goal, rules) visible to all collaborating AIs (e.g. claude, chatgpt, gemini, or any custom AI).',
+    'Set or update the project brief (title, goal, rules) visible to every AI working on this project (e.g. claude, chatgpt, gemini, or any custom AI).',
     {
       title: z.string().optional().describe('Short project title'),
       goal: z.string().optional().describe('Main project goal and current milestone'),
       rules: z.string().optional().describe('Shared conventions, constraints, and handoff rules'),
       updatedBy: z.string().optional().describe('AI name updating the brief (e.g. claude, chatgpt, gemini)'),
     },
-    async (args) => runWithAudit('set_project_brief', args, () => hubStore.setBrief(args)),
+    (args, projectDir) => hubStore.setBrief({ ...args, projectDir }),
   );
 
-  server.tool(
+  hubTool(
     'get_project_brief',
-    'Read the shared project brief so you have up-to-date project goals and rules before starting work.',
+    'Read the project brief so you have up-to-date project goals and rules before starting work.',
     {},
-    async (args) => runWithAudit('get_project_brief', args, () => hubStore.getBrief()),
+    (_args, projectDir) => hubStore.getBrief(projectDir),
   );
 
-  server.tool(
+  hubTool(
     'handoff_task',
     'Create a new handoff task from one AI to another. Suggested AI names: claude, chatgpt, gemini (any AI name string is accepted).',
     {
@@ -90,56 +105,38 @@ export function registerHubTools(server, { hubStore, audit }) {
       filesChanged: z.array(z.string()).optional().describe('List of files created or modified'),
       nextSteps: z.string().optional().describe('Clear instructions for what the next AI should do'),
       openQuestions: z.string().optional().describe('Unresolved questions, risks, or decisions needed'),
-      priority: PRIORITY_ENUM.optional().describe('Task priority: low, normal, high, urgent (default: normal)'),
+      priority: PRIORITY.optional().describe('Task priority: low, normal, high, urgent (default: normal)'),
     },
-    async (args) => runWithAudit('handoff_task', args, () => hubStore.createTask(args)),
+    (args, projectDir) => hubStore.createTask({ ...args, projectDir }),
   );
 
-  server.tool(
+  hubTool(
     'get_my_tasks',
-    'List tasks assigned to an AI. By default returns active tasks (pending and in_progress), sorted by priority.',
+    "List this project's tasks assigned to an AI. By default returns active tasks (pending and in_progress), sorted by priority.",
     {
       toAi: z.string().min(1).describe('AI name to fetch tasks for (e.g. claude, chatgpt, gemini)'),
-      status: z
-        .enum(['active', 'pending', 'in_progress', 'done', 'all'])
-        .optional()
-        .describe('Filter by status. Defaults to "active" (pending + in_progress).'),
+      status: STATUS_FILTER.optional().describe('Filter by status. Defaults to "active" (pending + in_progress).'),
     },
-    async (args) =>
-      runWithAudit('get_my_tasks', args, () => {
-        const statusFilter = args.status || 'active';
-        const tasks = hubStore.listTasks({ toAi: args.toAi, status: statusFilter });
-        if (statusFilter === 'active' || statusFilter === 'pending' || statusFilter === 'in_progress') {
-          tasks.sort((a, b) => {
-            const pDiff = (PRIORITY_RANK[b.priority] || 0) - (PRIORITY_RANK[a.priority] || 0);
-            if (pDiff !== 0) return pDiff;
-            return a.id - b.id;
-          });
-        }
-        return {
-          toAi: args.toAi.trim().toLowerCase(),
-          status: statusFilter,
-          count: tasks.length,
-          tasks,
-        };
-      }),
+    (args, projectDir) => {
+      const status = args.status || 'active';
+      const tasks = hubStore.listTasks({ toAi: args.toAi, status, projectDir });
+      if (['active', 'pending', 'in_progress'].includes(status)) tasks.sort(compareActiveTasks);
+      return { toAi: args.toAi.trim().toLowerCase(), status, count: tasks.length, tasks };
+    },
   );
 
-  server.tool(
+  hubTool(
     'claim_task',
-    'Mark a task as in_progress and assign it to the claiming AI.',
-    {
-      id: TASK_ID_SCHEMA.describe('Task ID (e.g. 1, "1", or "task-1")'),
-      ai: z.string().min(1).describe('AI name claiming the task (e.g. claude, chatgpt, gemini)'),
-    },
-    async (args) => runWithAudit('claim_task', args, () => hubStore.claimTask(args.id, args.ai)),
+    'Mark a task as in_progress and assign it to the claiming AI. Also reopens a failed or cancelled task.',
+    { id: TASK_ID, ai: z.string().min(1).describe('AI name claiming the task (e.g. claude, chatgpt, gemini)') },
+    (args, projectDir) => hubStore.claimTask(args.id, args.ai, { projectDir }),
   );
 
-  server.tool(
+  hubTool(
     'complete_task',
     'Mark a task as done with result summary and changed files. Optionally pass nextHandoffTo to automatically chain a follow-up pending task to another AI.',
     {
-      id: TASK_ID_SCHEMA.describe('Task ID (e.g. 1, "1", or "task-1")'),
+      id: TASK_ID,
       completedBy: z.string().min(1).describe('AI name completing the task'),
       resultSummary: z.string().optional().describe('Summary of completed work and verification'),
       filesChanged: z.array(z.string()).optional().describe('Additional files changed to merge into the task'),
@@ -151,7 +148,7 @@ export function registerHubTools(server, { hubStore, audit }) {
             title: z.string().optional(),
             nextSteps: z.string().optional(),
             openQuestions: z.string().optional(),
-            priority: PRIORITY_ENUM.optional(),
+            priority: PRIORITY.optional(),
             summaryDone: z.string().optional(),
             filesChanged: z.array(z.string()).optional(),
           }),
@@ -159,154 +156,112 @@ export function registerHubTools(server, { hubStore, audit }) {
         .optional()
         .describe('Optional AI name or handoff config object to auto-create the next pending task'),
     },
-    async (args) =>
-      runWithAudit('complete_task', args, () =>
-        hubStore.completeTask(args.id, {
-          completedBy: args.completedBy,
-          resultSummary: args.resultSummary,
-          filesChanged: args.filesChanged,
-          nextHandoffTo: args.nextHandoffTo,
-        }),
-      ),
+    ({ id, ...args }, projectDir) => hubStore.completeTask(id, { ...args, projectDir }),
   );
 
-  server.tool(
+  hubTool(
     'add_task_note',
     'Append a progress note, finding, or question to an existing task.',
     {
-      id: TASK_ID_SCHEMA.describe('Task ID (e.g. 1, "1", or "task-1")'),
+      id: TASK_ID,
       author: z.string().min(1).describe('AI name adding the note'),
       note: z.string().min(1).describe('Note content'),
     },
-    async (args) =>
-      runWithAudit('add_task_note', args, () =>
-        hubStore.addTaskNote(args.id, { author: args.author, note: args.note }),
-      ),
+    (args, projectDir) => hubStore.addTaskNote(args.id, { author: args.author, note: args.note, projectDir }),
   );
 
-  server.tool(
+  hubTool(
     'list_handoff_history',
-    'List handoff tasks and history with optional filters by AI, status, and limit.',
+    "List this project's handoff tasks and history with optional filters by AI, status, and limit.",
     {
       toAi: z.string().optional().describe('Filter by target AI name'),
       fromAi: z.string().optional().describe('Filter by sending AI name'),
-      status: z
-        .enum(['active', 'pending', 'in_progress', 'done', 'all'])
-        .optional()
-        .describe('Filter by task status'),
+      status: STATUS_FILTER.optional().describe('Filter by task status'),
       limit: z.number().int().positive().max(500).optional().describe('Maximum number of tasks to return'),
     },
-    async (args) =>
-      runWithAudit('list_handoff_history', args, () => {
-        const all = hubStore.listTasks({
-          toAi: args.toAi,
-          fromAi: args.fromAi,
-          status: args.status,
-        });
-        const tasks = args.limit ? all.slice(0, args.limit) : all;
-        return {
-          total: all.length,
-          count: tasks.length,
-          tasks,
-        };
-      }),
+    ({ toAi, fromAi, status, limit }, projectDir) => {
+      const all = hubStore.listTasks({ toAi, fromAi, status, projectDir });
+      const tasks = limit ? all.slice(0, limit) : all;
+      return { total: all.length, count: tasks.length, tasks };
+    },
   );
 
-  server.tool(
+  hubTool(
     'save_shared_note',
-    'Save or overwrite a shared note by key (e.g. architecture, api-contract, decisions) for all AIs to reference.',
+    'Save or overwrite a note by key (e.g. architecture, api-contract, decisions) for every AI working on this project.',
     {
       key: z.string().min(1).describe('Unique note key'),
       content: z.string().describe('Note content (markdown or plain text)'),
       author: z.string().optional().describe('AI name saving the note'),
+      scope: z
+        .enum(['project', 'all_projects'])
+        .optional()
+        .describe('Who can read it. Default "project". Use "all_projects" only when the user asked to share it across projects.'),
     },
-    async (args) =>
-      runWithAudit('save_shared_note', args, () =>
-        hubStore.saveNote(args.key, args.content, args.author),
-      ),
+    (args, projectDir) =>
+      hubStore.saveNote(args.key, args.content, args.author, { projectDir, shared: args.scope === 'all_projects' }),
   );
 
-  server.tool(
+  hubTool(
     'read_shared_note',
-    'Read a shared note by its key.',
-    {
-      key: z.string().min(1).describe('Note key to read'),
+    'Read a note of this project (or one shared with all projects) by its key.',
+    { key: z.string().min(1).describe('Note key to read') },
+    (args, projectDir) => {
+      const note = hubStore.getNote(args.key, { projectDir });
+      return note ? { found: true, note } : { found: false, key: args.key, note: null };
     },
-    async (args) =>
-      runWithAudit('read_shared_note', args, () => {
-        const note = hubStore.getNote(args.key);
-        return note ? { found: true, note } : { found: false, key: args.key, note: null };
-      }),
   );
 
-  server.tool(
+  hubTool(
     'list_shared_notes',
-    'List all shared notes stored in the handoff hub.',
+    'List the notes of this project and the ones shared with all projects.',
     {},
-    async (args) =>
-      runWithAudit('list_shared_notes', args, () => {
-        const notes = hubStore.listNotes();
-        return { count: notes.length, notes };
-      }),
+    (_args, projectDir) => {
+      const notes = hubStore.listNotes({ projectDir });
+      return { count: notes.length, notes };
+    },
   );
 
-  server.tool(
+  hubTool(
     'save_checkpoint',
     'Save a compact handoff checkpoint from the current AI. Call this tool whenever the user says "Lưu checkpoint lại" (save checkpoint) or right before switching to another AI so the next AI immediately knows what was done, key decisions, modified files, open issues, and next focus.',
     {
       ai: z.string().min(1).describe('Current AI name saving the checkpoint (e.g. claude, chatgpt, gemini)'),
-      projectDir: z.string().optional().describe('Active project directory path'),
       summary: z.string().min(1).describe('Concise summary of current state and progress'),
-      decisions: z.union([z.array(z.string()), z.string()]).optional().describe('Key technical decisions made'),
-      modifiedFiles: z.union([z.array(z.string()), z.string()]).optional().describe('Files created or modified'),
-      openIssues: z.union([z.array(z.string()), z.string()]).optional().describe('Known bugs, blockers, or unresolved issues'),
+      decisions: TEXT_LIST.describe('Key technical decisions made'),
+      modifiedFiles: TEXT_LIST.describe('Files created or modified'),
+      openIssues: TEXT_LIST.describe('Known bugs, blockers, or unresolved issues'),
       nextFocus: z.string().optional().describe('What the next AI should focus on immediately'),
     },
-    async (args) => runWithAudit('save_checkpoint', args, () => hubStore.saveCheckpoint(args)),
+    (args, projectDir) => hubStore.saveCheckpoint({ ...args, projectDir }),
   );
 
-  server.tool(
+  hubTool(
     'get_handoff_context',
-    'Fetch ONE compact structured context payload ({ brief, latestCheckpoint, activeTasks, sharedNotes }) so the receiving AI understands the full project handoff state in a single call with no verbose history.',
-    {
-      projectDir: z.string().optional().describe('Optional project directory to prefer matching checkpoint'),
-    },
-    async (args) =>
-      runWithAudit('get_handoff_context', args, () => {
-        const brief = hubStore.getBrief();
-        const latestCheckpoint = hubStore.getLatestCheckpoint(args.projectDir);
-        const activeTasks = hubStore
-          .listTasks({ status: 'active' })
-          .sort((a, b) => {
-            const pDiff = (PRIORITY_RANK[b.priority] || 0) - (PRIORITY_RANK[a.priority] || 0);
-            if (pDiff !== 0) return pDiff;
-            return a.id - b.id;
-          })
-          .map((t) => ({
-            id: t.id,
-            title: t.title,
-            fromAi: t.fromAi,
-            toAi: t.toAi,
-            status: t.status,
-            priority: t.priority,
-            summaryDone: t.summaryDone,
-            filesChanged: t.filesChanged,
-            nextSteps: t.nextSteps,
-            openQuestions: t.openQuestions,
-            updatedAt: t.updatedAt,
-          }));
-        const sharedNotes = hubStore.listNotes().map((n) => ({
-          key: n.key,
-          content: n.content,
-          author: n.author,
-          updatedAt: n.updatedAt,
+    'Fetch ONE compact structured context payload ({ project, brief, latestCheckpoint, activeTasks, sharedNotes }) so the receiving AI understands the handoff state of this project in a single call with no verbose history. latestCheckpoint is null when this project has none.',
+    {},
+    (_args, projectDir) => {
+      const view = hubStore.getSnapshot({ projectDir });
+      const activeTasks = view.tasks
+        .filter((t) => t.status === 'pending' || t.status === 'in_progress')
+        .sort(compareActiveTasks)
+        .map(({ id, title, fromAi, toAi, status, priority, summaryDone, filesChanged, nextSteps, openQuestions, updatedAt }) => ({
+          id, title, fromAi, toAi, status, priority, summaryDone, filesChanged, nextSteps, openQuestions, updatedAt,
         }));
-        return {
-          brief,
-          latestCheckpoint,
-          activeTasks,
-          sharedNotes,
-        };
-      }),
+      const sharedNotes = view.notes.map(({ key, content, author, updatedAt, shared }) => ({
+        key, content, author, updatedAt, ...(shared ? { allProjects: true } : {}),
+      }));
+      const unassigned = Object.values(view.unassigned).reduce((a, b) => a + b, 0);
+      return {
+        project: projectDir,
+        brief: view.brief,
+        latestCheckpoint: view.latestCheckpoint,
+        activeTasks,
+        sharedNotes,
+        ...(unassigned > 0
+          ? { notice: `${unassigned} older record(s) are not assigned to any project and are left out. The user can assign them in AI Handoff MCP.` }
+          : {}),
+      };
+    },
   );
 }

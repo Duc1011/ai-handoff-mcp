@@ -6,10 +6,15 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  windows:
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -24,14 +29,25 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Node.js dependencies
-        run: npm ci
+      - name: Install server packages
+        run: npm ci --ignore-scripts
 
-      - name: Run Node.js verification suite
-        run: node tests/verify.mjs
+      - name: Fetch Rust dependencies
+        run: npm run setup:rust
 
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path desktop-rust/Cargo.toml
+      - name: Server tests
+        run: npm test
 
-      - name: Build Rust release binary
-        run: cargo build --release --manifest-path desktop-rust/Cargo.toml
+      - name: Desktop app tests
+        run: npm run test:rust
+
+      # Clean build, ZIP check, then every end-to-end case on the unpacked ZIP.
+      - name: Build and test the release package
+        run: npm run release -- -SkipTests
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Handoff-MCP-win-x64
+          path: release/v*/
+          if-no-files-found: error

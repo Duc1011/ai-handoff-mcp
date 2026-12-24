@@ -1,0 +1,2 @@
+# Same line endings on every computer, so that packages built anywhere hold the same files.
+* text=auto eol=lf

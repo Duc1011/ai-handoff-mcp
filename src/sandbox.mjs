@@ -39,6 +39,12 @@ function makeCodeError(code, message) {
   return err;
 }
 
+/** The app's own files in the data folder. They are changed only through the hub, never as plain files. */
+const DATA_FILES = [
+  'hub.json', 'hub.json.bak', 'hub.lock', 'HANDOFF.md', 'backups', 'app-instance.json', 'server-process.json',
+  'audit.jsonl', 'audit.1.jsonl', 'audit.2.jsonl', 'audit.3.jsonl', 'audit.lock',
+];
+
 /**
  * Resolves a path via fs.realpathSync when it exists. For paths that do not
  * exist yet, walks up to the nearest existing ancestor, resolves its realpath,
@@ -126,6 +132,18 @@ export function createSandbox(config = {}) {
       .map((entry) => safeResolveRealPath(expandHome(entry.trim())))
   );
 
+  if (config.dataDir) {
+    rawDenied.push(...DATA_FILES.map((name) => path.join(config.dataDir, name)));
+    // Block the whole folder too, unless the user keeps the project itself inside it.
+    const dataDir = safeResolveRealPath(config.dataDir);
+    if (!allowedRoots.some((root) => isSameOrInside(root, dataDir))) rawDenied.push(dataDir);
+  }
+
+  /** Copies of .env made before each settings change hold the same key as .env itself. */
+  const envBackupPrefix = config.envFile
+    ? `${normalizeForCompare(safeResolveRealPath(expandHome(config.envFile.trim())))}.backup.`
+    : null;
+
   const deniedPaths = dedupeResolved(
     rawDenied
       .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
@@ -148,7 +166,13 @@ export function createSandbox(config = {}) {
   }
 
   function matchesDenied(candidatePath) {
+    if (envBackupPrefix && normalizeForCompare(candidatePath).startsWith(envBackupPrefix)) return true;
     return deniedPaths.some((denied) => isSameOrInside(candidatePath, denied));
+  }
+
+  /** True when a blocked path sits below this folder: moving or deleting the folder would affect it. */
+  function containsDenied(resolvedPath) {
+    return deniedPaths.some((denied) => isSameOrInside(denied, resolvedPath) && fs.existsSync(denied));
   }
 
   function matchesAllowed(candidatePath) {
@@ -199,6 +223,7 @@ export function createSandbox(config = {}) {
     assertAllowedPath,
     isPathDenied,
     isPathAllowed,
+    containsDenied,
     allowedRoots: [...allowedRoots],
     deniedPaths: [...deniedPaths],
   };

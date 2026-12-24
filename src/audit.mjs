@@ -1,128 +1,120 @@
+/**
+ * Audit log (data/audit.jsonl): which tool ran, when, for how long, and whether it worked.
+ *
+ * Arguments can hold source code, commands and summaries, so by default only metadata is written:
+ * paths, ids, AI names, numbers and switches. Free text is replaced by its length. Full arguments
+ * are recorded only when the user turns on MCP_AUDIT_DETAIL.
+ */
 import fs from 'node:fs';
 import path from 'node:path';
+import { readLastLines, withFileLock } from './storage.mjs';
 
 const SENSITIVE_KEY_RE = /(api[_-]?key|token|secret|password|authorization|cookie|credential)/i;
 const MAX_STRING_LEN = 500;
-const MAX_ERROR_LEN = 1000;
-const MAX_ARRAY_ITEMS = 50;
-const MAX_OBJECT_KEYS = 50;
+const MAX_ERROR_LEN = 300;
+const MAX_ITEMS = 50;
 const MAX_DEPTH = 6;
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
+const ARCHIVES = 3;
 
-function truncateString(str, maxLen = MAX_STRING_LEN) {
-  if (str.length <= maxLen) return str;
-  return `${str.slice(0, maxLen)}... [truncated ${str.length} chars]`;
+/** Text arguments that describe what was touched, not what it contained. */
+const METADATA_KEYS = new Set([
+  'path', 'paths', 'pathA', 'pathB', 'source', 'destination', 'cwd', 'projectDir', 'filesChanged', 'modifiedFiles',
+  'glob', 'pattern', 'exclude', 'id', 'key', 'ai', 'fromAi', 'toAi', 'nextHandoffTo', 'author', 'completedBy',
+  'updatedBy', 'status', 'priority', 'scope', 'encoding', 'shell',
+]);
+
+function truncate(value, max) {
+  return value.length <= max ? value : `${value.slice(0, max)}... [${value.length} chars]`;
 }
 
-function sanitizeValue(value, depth = 0, seen = new WeakSet()) {
-  if (value === null || value === undefined) return value;
-
-  const type = typeof value;
-  if (type === 'string') return truncateString(value, MAX_STRING_LEN);
-  if (type === 'number' || type === 'boolean') return value;
-  if (type === 'bigint') return value.toString();
-  if (type === 'function') return '[Function]';
-  if (type === 'symbol') return value.toString();
-
-  if (depth >= MAX_DEPTH) return '[MaxDepth]';
-
-  if (value instanceof Error) {
-    return truncateString(value.message || String(value), MAX_ERROR_LEN);
+function sanitize(value, detail, key = '', depth = 0) {
+  if (value === null || value === undefined || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (SENSITIVE_KEY_RE.test(key)) return '[REDACTED]';
+  const visible = detail || METADATA_KEYS.has(key);
+  if (typeof value === 'string') return visible ? truncate(value, MAX_STRING_LEN) : `[hidden: ${value.length} chars]`;
+  if (depth >= MAX_DEPTH) return '[...]';
+  if (Array.isArray(value)) {
+    if (!visible) return `[hidden: ${value.length} items]`;
+    const items = value.slice(0, MAX_ITEMS).map((item) => sanitize(item, detail, key, depth + 1));
+    return value.length > MAX_ITEMS ? [...items, `... [${value.length - MAX_ITEMS} more]`] : items;
   }
-
-  if (Buffer.isBuffer(value)) {
-    return `[Buffer ${value.length} bytes]`;
-  }
-
-  if (seen.has(value)) return '[Circular]';
-  seen.add(value);
-
-  try {
-    if (Array.isArray(value)) {
-      const sliced = value.slice(0, MAX_ARRAY_ITEMS).map((item) => sanitizeValue(item, depth + 1, seen));
-      if (value.length > MAX_ARRAY_ITEMS) {
-        sliced.push(`... [${value.length - MAX_ARRAY_ITEMS} more items]`);
-      }
-      return sliced;
-    }
-
-    const keys = Object.keys(value);
-    const out = {};
-    const limit = Math.min(keys.length, MAX_OBJECT_KEYS);
-    for (let i = 0; i < limit; i += 1) {
-      const key = keys[i];
-      if (SENSITIVE_KEY_RE.test(key)) {
-        out[key] = '[REDACTED]';
-      } else {
-        out[key] = sanitizeValue(value[key], depth + 1, seen);
-      }
-    }
-    if (keys.length > MAX_OBJECT_KEYS) {
-      out.__truncatedKeys = keys.length - MAX_OBJECT_KEYS;
-    }
-    return out;
-  } finally {
-    seen.delete(value);
-  }
+  if (typeof value !== 'object') return String(value);
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .slice(0, MAX_ITEMS)
+      .map(([k, v]) => [k, sanitize(v, detail, k, depth + 1)]),
+  );
 }
 
-function formatError(error) {
-  if (error === undefined || error === null || error === '') return null;
-  if (error instanceof Error) return truncateString(error.message || String(error), MAX_ERROR_LEN);
-  return truncateString(String(error), MAX_ERROR_LEN);
+/** Our own error texts are safe to keep; one that quotes free text carries a shorter `auditMessage`. */
+function describeError(error, detail) {
+  if (!error) return null;
+  const message = (!detail && error.auditMessage) || error.message || String(error);
+  return truncate(error.code && !message.includes(error.code) ? `[${error.code}] ${message}` : message, MAX_ERROR_LEN);
 }
 
-export function createAuditLogger(dataDir) {
-  const resolvedDir = path.resolve(dataDir);
-  const logPath = path.join(resolvedDir, 'audit.jsonl');
+/**
+ * @param {string} dataDir
+ * @param {{ detail?: () => boolean, maxBytes?: number }} [options]
+ */
+export function createAuditLogger(dataDir, { detail = () => false, maxBytes = DEFAULT_MAX_BYTES } = {}) {
+  const dir = path.resolve(dataDir);
+  const logPath = path.join(dir, 'audit.jsonl');
+  const archive = (n) => path.join(dir, `audit.${n}.jsonl`);
+  fs.mkdirSync(dir, { recursive: true });
 
-  fs.mkdirSync(resolvedDir, { recursive: true });
+  function rotateIfLarge() {
+    if (fs.statSync(logPath).size <= maxBytes) return;
+    withFileLock(
+      path.join(dir, 'audit.lock'),
+      () => {
+        if (fs.statSync(logPath).size <= maxBytes) return; // Another process rotated it first.
+        for (let n = ARCHIVES; n >= 1; n -= 1) {
+          const from = n === 1 ? logPath : archive(n - 1);
+          if (fs.existsSync(from)) fs.renameSync(from, archive(n));
+        }
+      },
+      { timeoutMs: 500 },
+    );
+  }
 
   function logEvent({ tool, args, ok, durationMs, error = null, client = null } = {}) {
+    const full = Boolean(detail());
     const entry = {
       ts: new Date().toISOString(),
-      tool: tool != null ? String(tool) : 'unknown',
-      args: args !== undefined ? sanitizeValue(args) : null,
+      tool: tool ? String(tool) : 'unknown',
+      args: sanitize(args ?? null, full),
       ok: Boolean(ok),
-      durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : 0,
-      error: formatError(error),
-      client: client != null && client !== '' ? String(client) : null,
+      durationMs: durationMs >= 0 ? Math.round(durationMs) : 0,
+      error: describeError(error, full),
+      client: client ? String(client) : null,
     };
-
     try {
-      fs.mkdirSync(resolvedDir, { recursive: true });
+      fs.mkdirSync(dir, { recursive: true });
       fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, 'utf8');
+      rotateIfLarge();
     } catch (err) {
       console.error(`[audit] Failed to write audit log: ${err?.message ?? err}`);
     }
   }
 
-  /**
-   * Returns up to `limit` most recent audit entries, ordered newest first.
-   * Returns [] if the audit log file does not exist yet.
-   */
+  /** Up to `limit` most recent entries, newest first. Reads only the end of the log. */
   function readRecent(limit = 100) {
-    const count = Number.isFinite(limit) ? Math.floor(limit) : 100;
-    if (count <= 0 || !fs.existsSync(logPath)) return [];
-
-    const raw = fs.readFileSync(logPath, 'utf8');
-    const lines = raw.split(/\r?\n/);
     const entries = [];
-
-    for (let i = lines.length - 1; i >= 0 && entries.length < count; i -= 1) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        entries.push(JSON.parse(line));
-      } catch {
-        // Skip malformed lines gracefully.
+    for (const file of [logPath, archive(1)]) {
+      if (entries.length >= limit) break;
+      for (const line of readLastLines(file, limit - entries.length)) {
+        try {
+          entries.push(JSON.parse(line));
+        } catch {
+          // Skip a damaged line.
+        }
       }
     }
-
     return entries;
   }
 
-  return {
-    logEvent,
-    readRecent,
-  };
+  return { logEvent, readRecent };
 }

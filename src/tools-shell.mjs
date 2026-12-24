@@ -49,7 +49,7 @@ function resolveShellSpec(requestedShell, command) {
     }
     throw Object.assign(
       new Error(`Unsupported shell "${requestedShell}". Allowed on Windows: powershell, pwsh, cmd, bash.`),
-      { code: 'INVALID_SHELL' }
+      { code: 'INVALID_SHELL', auditMessage: 'Unsupported shell' }
     );
   }
 
@@ -64,8 +64,30 @@ function resolveShellSpec(requestedShell, command) {
   }
   throw Object.assign(
     new Error(`Unsupported shell "${requestedShell}". Allowed on Unix: sh, bash, zsh.`),
-    { code: 'INVALID_SHELL' }
+    { code: 'INVALID_SHELL', auditMessage: 'Unsupported shell' }
   );
+}
+
+/**
+ * Variables a command needs to find programs and temporary folders. Anything else, such as an API
+ * key exported in the user's session, stays out unless its name is listed in MCP_SHELL_ENV_ALLOW.
+ */
+const SHELL_ENV = new Set([
+  // Windows
+  'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT', 'PSMODULEPATH', 'OS', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'ALLUSERSPROFILE', 'PUBLIC',
+  'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)', 'COMMONPROGRAMW6432',
+  'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER',
+  // Unix
+  'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR',
+  // Both, and the locations of common toolchains
+  'PATH', 'TEMP', 'TMP', 'JAVA_HOME', 'CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'GOROOT', 'NVM_HOME', 'NVM_SYMLINK', 'NVM_DIR',
+  'PNPM_HOME', 'VOLTA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'DOTNET_ROOT', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'PYTHONUTF8',
+]);
+
+export function buildShellEnv(source, extraNames = []) {
+  const allowed = new Set([...SHELL_ENV, ...extraNames.map((n) => n.toUpperCase())]);
+  return Object.fromEntries(Object.entries(source).filter(([name]) => allowed.has(name.toUpperCase())));
 }
 
 function killProcessTree(child) {
@@ -90,41 +112,30 @@ function killProcessTree(child) {
 }
 
 export function registerShellTools(server, { sandbox, audit, config }) {
-  const maxTimeout = Number(config?.commandTimeout) || 30000;
-  const maxOutput = Number(config?.maxOutput) || 1048576;
+  const getMaxTimeout = () => Number(config?.commandTimeout) || 30000;
+  const getMaxOutput = () => Number(config?.maxOutput) || 1048576;
 
   server.tool(
     'run_command',
-    'Execute a shell command inside an allowed directory (subject to MCP_ENABLE_SHELL, timeout, and output limits).',
+    "Run a shell command on the user's computer. Off unless the user enabled it (MCP_ENABLE_SHELL). The command starts in an allowed folder but is NOT confined to it: it runs with all rights of the user's account. Subject to time and output limits.",
     {
       command: z.string().min(1).describe('Command string to execute'),
-      cwd: z.string().optional().describe('Working directory (defaults to first allowed root)'),
+      cwd: z.string().optional().describe('Working directory to start in (defaults to the project folder)'),
       timeoutMs: z.number().int().min(100).optional().describe('Timeout in milliseconds (clamped to MCP_COMMAND_TIMEOUT)'),
       shell: z.string().optional().describe('Shell to use (Windows default: powershell; Unix default: /bin/sh)'),
     },
     async (args) => {
       const start = Date.now();
       const { command, cwd: requestedCwd, timeoutMs, shell } = args;
-      const auditArgs = {
-        command: command.length > 500 ? `${command.slice(0, 500)}...` : command,
-        cwd: requestedCwd ?? null,
-        timeoutMs: timeoutMs ?? null,
-        shell: shell ?? null,
-      };
+      const [maxTimeout, maxOutput] = [getMaxTimeout(), getMaxOutput()];
+      const log = (ok, error, extra = {}) =>
+        audit?.logEvent?.({ tool: 'run_command', args: { ...args, ...extra }, ok, durationMs: Date.now() - start, error });
 
       if (!config?.shellEnabled) {
-        const msg = 'Shell execution is disabled (MCP_ENABLE_SHELL=false in .env).';
-        audit?.logEvent?.({
-          tool: 'run_command',
-          args: auditArgs,
-          ok: false,
-          durationMs: Date.now() - start,
-          error: msg,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: msg }],
-        };
+        const msg =
+          'Shell commands are disabled. The user can enable them in AI Handoff MCP → Cài đặt → Bảo mật (MCP_ENABLE_SHELL=true).';
+        log(false, 'Shell commands are disabled');
+        return { isError: true, content: [{ type: 'text', text: msg }] };
       }
 
       let resolvedCwd;
@@ -141,19 +152,9 @@ export function registerShellTools(server, { sandbox, audit, config }) {
         }
         shellSpec = resolveShellSpec(shell, command);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        log(false, err);
         const code = err?.code ? `[${err.code}] ` : '';
-        audit?.logEvent?.({
-          tool: 'run_command',
-          args: auditArgs,
-          ok: false,
-          durationMs: Date.now() - start,
-          error: `${code}${msg}`,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `${code}${msg}` }],
-        };
+        return { isError: true, content: [{ type: 'text', text: `${code}${err?.message ?? err}` }] };
       }
 
       const effectiveTimeout = Math.max(100, Math.min(timeoutMs ?? maxTimeout, maxTimeout));
@@ -172,6 +173,7 @@ export function registerShellTools(server, { sandbox, audit, config }) {
         try {
           child = spawn(shellSpec.exe, shellSpec.args, {
             cwd: resolvedCwd,
+            env: buildShellEnv(process.env, config.shellEnvAllow),
             windowsHide: true,
             detached: !IS_WIN,
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -252,13 +254,7 @@ export function registerShellTools(server, { sandbox, audit, config }) {
             ? `Exited with code ${result.exitCode}`
             : null;
 
-      audit?.logEvent?.({
-        tool: 'run_command',
-        args: { ...auditArgs, cwd: resolvedCwd },
-        ok,
-        durationMs,
-        error: errorMsg,
-      });
+      log(ok, errorMsg, { cwd: resolvedCwd });
 
       const payload = {
         exitCode: result.exitCode,
@@ -283,7 +279,7 @@ export function registerShellTools(server, { sandbox, audit, config }) {
 
   server.tool(
     'get_platform_info',
-    'Return non-sensitive platform, runtime, and sandbox configuration details (never dumps environment variables).',
+    'Return non-sensitive platform, runtime, and folder access details (never dumps environment variables).',
     {},
     async () => {
       const start = Date.now();
@@ -296,18 +292,13 @@ export function registerShellTools(server, { sandbox, audit, config }) {
         nodeVersion: process.version,
         defaultShell: IS_WIN ? 'powershell.exe' : '/bin/sh',
         homeDir: os.homedir(),
+        activeProject: config?.activeProject || null,
         allowedRoots: sandbox.allowedRoots,
         shellEnabled: Boolean(config?.shellEnabled),
-        commandTimeout: maxTimeout,
-        maxOutput,
+        commandTimeout: getMaxTimeout(),
+        maxOutput: getMaxOutput(),
       };
-      audit?.logEvent?.({
-        tool: 'get_platform_info',
-        args: {},
-        ok: true,
-        durationMs: Date.now() - start,
-        error: null,
-      });
+      audit?.logEvent?.({ tool: 'get_platform_info', args: {}, ok: true, durationMs: Date.now() - start });
       return toTextResult(info);
     }
   );

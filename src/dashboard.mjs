@@ -1,34 +1,59 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { isLoopbackHost } from './config.mjs';
+
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-const FORWARDING_HEADERS = new Set([
-  'cf-connecting-ip',
-  'x-forwarded-for',
-  'x-real-ip',
-  'forwarded',
-]);
+const FORWARDING_HEADERS = ['cf-connecting-ip', 'x-forwarded-for', 'x-real-ip', 'forwarded'];
+const SESSION_HEADER = 'x-dashboard-session';
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const TICKET_TTL_MS = 60 * 1000;
 
 /**
- * Check whether an HTTP request originates strictly from localhost
- * without any proxy/tunnel forwarding headers.
+ * True for a request made on this computer, without a proxy, to a loopback address. The Host check
+ * stops a web page that points its own domain name at 127.0.0.1 from reading the dashboard.
  *
  * @param {import('node:http').IncomingMessage} req
- * @returns {boolean}
  */
 export function isLocalOnlyRequest(req) {
-  const remoteAddress = req?.socket?.remoteAddress;
-  if (!remoteAddress || !LOOPBACK_ADDRESSES.has(remoteAddress)) {
-    return false;
-  }
+  if (!LOOPBACK_ADDRESSES.has(req?.socket?.remoteAddress)) return false;
+  if (FORWARDING_HEADERS.some((name) => req.headers?.[name] !== undefined)) return false;
+  return isLoopbackHost(String(req.headers?.host ?? '').replace(/:\d+$/, ''));
+}
 
-  const headers = req?.headers;
-  if (headers && typeof headers === 'object') {
-    for (const key of Object.keys(headers)) {
-      if (FORWARDING_HEADERS.has(key.toLowerCase()) && headers[key] !== undefined) {
-        return false;
-      }
-    }
-  }
+const digest = (value) => createHash('sha256').update(String(value)).digest('hex');
 
-  return true;
+/**
+ * Dashboard sign-in, kept in memory. The desktop app asks for a one-time ticket with the Bearer key
+ * and opens the browser with it; the page trades the ticket for a session. Without the desktop app,
+ * the user pastes the Bearer key into the page once.
+ */
+export function createDashboardAuth({ now = Date.now } = {}) {
+  const tickets = new Map();
+  const sessions = new Map();
+  const issue = (store, ttl) => {
+    for (const [key, expires] of store) if (expires <= now()) store.delete(key);
+    const value = randomBytes(32).toString('base64url');
+    store.set(digest(value), now() + ttl);
+    return value;
+  };
+  return {
+    issueTicket: () => issue(tickets, TICKET_TTL_MS),
+    redeemTicket(ticket) {
+      const key = digest(ticket);
+      const valid = (tickets.get(key) ?? 0) > now();
+      tickets.delete(key);
+      return valid;
+    },
+    openSession: () => issue(sessions, SESSION_TTL_MS),
+    isSessionValid: (session) => Boolean(session) && (sessions.get(digest(session)) ?? 0) > now(),
+    closeSession: (session) => sessions.delete(digest(session)),
+  };
+}
+
+/** Compare secrets without revealing how much of a guess was right. */
+export function isBearerValid(req, apiKey) {
+  const match = String(req.headers?.authorization ?? '').match(/^Bearer\s+(.+)$/i);
+  if (!match || !apiKey) return false;
+  return timingSafeEqual(Buffer.from(digest(match[1].trim())), Buffer.from(digest(apiKey)));
 }
 
 const DASHBOARD_HTML = `<!DOCTYPE html>
@@ -520,6 +545,23 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   .muted { color: var(--muted); }
+  [hidden] { display: none !important; }
+  select, input[type="password"] {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    max-width: 360px;
+  }
+  .login { max-width: 520px; margin: 48px auto; }
+  .login form { display: flex; gap: 8px; margin-top: 12px; }
+  .login input { flex: 1; max-width: none; }
+  .login-error { color: var(--danger); font-size: 12px; margin-top: 8px; min-height: 18px; }
+  .state-tag { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 4px; }
+  .state-failed { background: rgba(248, 113, 113, 0.22); color: #fca5a5; }
+  .state-cancelled { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
 </style>
 </head>
 <body>
@@ -538,20 +580,35 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <span class="pill" id="shell-badge">Shell: —</span>
       <span class="pill" id="roots-badge">Thư mục: —</span>
     </div>
-    <div class="controls">
+    <div class="controls" id="controls" hidden>
+      <select id="project-select" aria-label="Dự án đang xem"></select>
       <label class="toggle">
         <input type="checkbox" id="auto-refresh" checked />
         <span>Tự làm mới (3s)</span>
       </label>
       <button class="primary" id="refresh-btn" type="button">Làm mới</button>
+      <button id="logout-btn" type="button">Khóa lại</button>
     </div>
   </header>
+
+  <section class="card login" id="login" hidden>
+    <h2 class="card-title">Mở khóa bảng điều khiển</h2>
+    <p class="muted">Trang này hiển thị lịch sử bàn giao và Audit Log nên cần xác thực. Cách nhanh nhất: trong app, mở <strong>Cài đặt → Local MCP → Mở Dashboard</strong>. Hoặc dán Bearer Key vào đây.</p>
+    <form id="login-form">
+      <input type="password" id="login-key" autocomplete="off" placeholder="Bearer Key" aria-label="Bearer Key" />
+      <button class="primary" type="submit">Mở khóa</button>
+    </form>
+    <div class="login-error" id="login-error" role="alert"></div>
+  </section>
+
+  <div id="content" hidden>
 
   <section class="stats-grid" id="stats-grid">
     <div class="stat-card"><div class="stat-label">Tổng công việc</div><div class="stat-value" id="stat-total">0</div></div>
     <div class="stat-card"><div class="stat-label">Chờ xử lý</div><div class="stat-value pending" id="stat-pending">0</div></div>
     <div class="stat-card"><div class="stat-label">Đang làm</div><div class="stat-value progress" id="stat-progress">0</div></div>
     <div class="stat-card"><div class="stat-label">Hoàn thành</div><div class="stat-value done" id="stat-done">0</div></div>
+    <div class="stat-card"><div class="stat-label">Lỗi / Đã hủy</div><div class="stat-value" id="stat-stopped">0</div></div>
     <div class="stat-card"><div class="stat-label">Ghi chú dùng chung</div><div class="stat-value" id="stat-notes">0</div></div>
     <div class="stat-card"><div class="stat-label">Nhật ký gần đây</div><div class="stat-value" id="stat-audit">0</div></div>
   </section>
@@ -582,7 +639,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
     <div class="kanban-col">
       <div class="col-header done">
-        <span>Hoàn thành (done)</span>
+        <span>Đã kết thúc</span>
         <span class="count-badge" id="count-done">0</span>
       </div>
       <div id="col-done"></div>
@@ -626,6 +683,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </table>
     </div>
   </section>
+  </div>
 </div>
 
 <script>
@@ -634,6 +692,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   const expandedTasks = new Set();
   let timerId = null;
+  let view = 'active';
+
+  // The session lives in this tab only (not in a cookie, which other local ports would also receive).
+  const session = {
+    get() { try { return sessionStorage.getItem('dashboard-session') || ''; } catch { return this.value || ''; } },
+    set(v) {
+      this.value = v;
+      try { if (v) sessionStorage.setItem('dashboard-session', v); else sessionStorage.removeItem('dashboard-session'); } catch { /* private mode */ }
+    },
+  };
 
   const PRIO_LABELS = {
     urgent: 'Khẩn cấp',
@@ -641,6 +709,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     normal: 'Bình thường',
     low: 'Thấp',
   };
+
+  const STATE_LABELS = { failed: 'Lỗi', cancelled: 'Đã hủy' };
+
+  function projectLabel(record) {
+    if (record.shared) return 'Dùng chung mọi dự án';
+    return record.projectDir || 'Chưa gán dự án';
+  }
 
   function escapeHtml(value) {
     if (value === null || value === undefined) return '';
@@ -723,8 +798,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       '<article class="task-card">' +
         '<div class="task-top">' +
           '<span class="task-id">#' + escapeHtml(task.id) + '</span>' +
+          (STATE_LABELS[task.status] ? '<span class="state-tag state-' + task.status + '">' + STATE_LABELS[task.status] + '</span>' : '') +
           '<span class="prio prio-' + prioClass + '">' + escapeHtml(prioText) + '</span>' +
         '</div>' +
+        (view === 'all' ? '<div class="muted" style="font-size:11px">' + escapeHtml(projectLabel(task)) + '</div>' : '') +
         '<h3 class="task-title">' + escapeHtml(task.title) + '</h3>' +
         '<div class="handoff-route">' +
           renderAiBadge(task.fromAi) +
@@ -830,6 +907,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }).join('');
   }
 
+  function renderProjectSelect(data) {
+    const select = document.getElementById('project-select');
+    const active = (data.meta && data.meta.activeProject) || '';
+    const options = [['active', active ? 'Dự án đang mở: ' + active : 'Dự án đang mở'], ['all', 'Tất cả dự án']];
+    for (const p of data.projects || []) if (p.projectDir !== active) options.push([p.projectDir, p.projectDir]);
+    const html = options.map(([v, label]) =>
+      '<option value="' + escapeHtml(v) + '"' + (v === view ? ' selected' : '') + '>' + escapeHtml(label) + '</option>'
+    ).join('');
+    if (select.dataset.html !== html) { select.innerHTML = html; select.dataset.html = html; }
+  }
+
   function renderDashboard(data) {
     const meta = data.meta || {};
     const stats = data.stats || { total: 0, pending: 0, in_progress: 0, done: 0, byAi: {} };
@@ -850,6 +938,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     document.getElementById('stat-pending').textContent = stats.pending || 0;
     document.getElementById('stat-progress').textContent = stats.in_progress || 0;
     document.getElementById('stat-done').textContent = stats.done || 0;
+    document.getElementById('stat-stopped').textContent = (stats.failed || 0) + (stats.cancelled || 0);
+    renderProjectSelect(data);
     document.getElementById('stat-notes').textContent = notes.length;
     document.getElementById('stat-audit').textContent = audit.length;
 
@@ -882,6 +972,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const grouped = { pending: [], in_progress: [], done: [] };
     for (const t of tasks) {
       if (grouped[t.status]) grouped[t.status].push(t);
+      else if (STATE_LABELS[t.status]) grouped.done.push(t);
     }
     const prioRank = { urgent: 4, high: 3, normal: 2, low: 1 };
     const sortActive = (a, b) => ((prioRank[b.priority] || 0) - (prioRank[a.priority] || 0)) || (a.id - b.id);
@@ -913,11 +1004,39 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     document.getElementById('last-updated').textContent = 'Cập nhật lúc: ' + new Date().toLocaleTimeString('vi-VN', { hour12: false });
   }
 
+  function setLocked(locked, message) {
+    document.getElementById('login').hidden = !locked;
+    document.getElementById('content').hidden = locked;
+    document.getElementById('controls').hidden = locked;
+    document.getElementById('login-error').textContent = message || '';
+    if (locked) {
+      document.getElementById('server-status').innerHTML = '<span class="dot warn"></span><span>Đang khóa</span>';
+      document.getElementById('login-key').focus();
+    }
+    scheduleAutoRefresh();
+  }
+
+  async function signIn(options) {
+    const res = await fetch('/api/dashboard/session', { method: 'POST', ...options });
+    if (!res.ok) return false;
+    session.set((await res.json()).session);
+    return true;
+  }
+
   async function refresh() {
+    if (!session.get()) return;
     try {
-      const res = await fetch('/api/dashboard', { cache: 'no-store' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const res = await fetch('/api/dashboard?project=' + encodeURIComponent(view), {
+        cache: 'no-store',
+        headers: { 'X-Dashboard-Session': session.get() },
+      });
+      if (res.status === 401) {
+        session.set('');
+        setLocked(true, 'Phiên đã hết hạn. Hãy mở khóa lại.');
+        return;
+      }
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
       renderDashboard(data);
     } catch (err) {
       document.getElementById('server-status').innerHTML =
@@ -926,97 +1045,142 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
 
   function scheduleAutoRefresh() {
-    if (timerId) {
-      clearInterval(timerId);
-      timerId = null;
-    }
-    if (document.getElementById('auto-refresh').checked) {
-      timerId = setInterval(refresh, 3000);
-    }
+    clearInterval(timerId);
+    timerId = null;
+    const wanted = document.getElementById('auto-refresh').checked && !document.hidden && session.get();
+    if (wanted) timerId = setInterval(refresh, 3000);
   }
 
   document.getElementById('refresh-btn').addEventListener('click', refresh);
   document.getElementById('auto-refresh').addEventListener('change', scheduleAutoRefresh);
+  document.getElementById('project-select').addEventListener('change', (ev) => { view = ev.target.value; refresh(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); scheduleAutoRefresh(); });
+  document.getElementById('logout-btn').addEventListener('click', async () => {
+    const headers = { 'X-Dashboard-Session': session.get() };
+    session.set('');
+    setLocked(true);
+    await fetch('/api/dashboard/session', { method: 'DELETE', headers }).catch(() => {});
+  });
+  document.getElementById('login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const input = document.getElementById('login-key');
+    const ok = await signIn({ headers: { Authorization: 'Bearer ' + input.value.trim() } }).catch(() => false);
+    input.value = '';
+    setLocked(!ok, ok ? '' : 'Bearer Key không đúng.');
+    if (ok) refresh();
+  });
 
-  refresh();
-  scheduleAutoRefresh();
+  (async function start() {
+    const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
+    if (ticket) {
+      history.replaceState(null, '', location.pathname);
+      await signIn({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }) }).catch(() => false);
+    }
+    setLocked(!session.get());
+    refresh();
+  })();
 })();
 </script>
 </body>
 </html>`;
 
+const ROUTES = {
+  '/dashboard': ['GET'],
+  '/api/dashboard': ['GET'],
+  '/api/dashboard/session': ['POST', 'DELETE'],
+  '/api/dashboard/ticket': ['POST'],
+};
+
+async function readSmallJson(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 4096) return {};
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 /**
- * Handle local-only dashboard routes (`/dashboard` and `/api/dashboard`).
- * Returns `true` if the request was handled, `false` otherwise.
+ * Handle the dashboard routes. The page itself carries no data; history and audit entries are sent
+ * only to a signed-in session. Returns `true` if the request was handled.
  *
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
- * @param {{ hubStore: object, audit?: { readRecent: Function }, config?: object }} deps
- * @returns {boolean}
+ * @param {{ hubStore: object, audit: { readRecent: Function }, config: object, auth: ReturnType<typeof createDashboardAuth> }} deps
  */
-export function handleDashboardRequest(req, res, { hubStore, audit, config } = {}) {
-  let pathname;
-  try {
-    pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
-  } catch {
-    return false;
-  }
+export async function handleDashboardRequest(req, res, { hubStore, audit, config, auth }) {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  const methods = ROUTES[url.pathname];
+  if (!methods) return false;
 
-  if (pathname !== '/dashboard' && pathname !== '/api/dashboard') {
-    return false;
-  }
-
-  if (!isLocalOnlyRequest(req)) {
-    res.writeHead(403, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-    });
-    res.end(
-      JSON.stringify({
-        error: 'Forbidden: dashboard is accessible only from localhost without forwarding headers.',
-      }),
-    );
-    return true;
-  }
-
-  const method = (req.method || 'GET').toUpperCase();
-  if (method !== 'GET') {
-    res.writeHead(405, {
-      'Content-Type': 'application/json; charset=utf-8',
-      Allow: 'GET',
-      'Cache-Control': 'no-store',
-    });
-    res.end(JSON.stringify({ error: `Method ${method} not allowed` }));
-    return true;
-  }
-
-  if (pathname === '/api/dashboard') {
-    const snapshot = hubStore ? hubStore.getSnapshot() : { brief: {}, tasks: [], notes: [], stats: {} };
-    const recentAudit = audit && typeof audit.readRecent === 'function' ? audit.readRecent(100) : [];
-    const payload = {
-      ...snapshot,
-      audit: recentAudit,
-      meta: {
-        port: config?.port ?? null,
-        shellEnabled: Boolean(config?.shellEnabled),
-        allowedRoots: Array.isArray(config?.allowedRoots) ? config.allowedRoots : [],
-      },
-    };
-    res.writeHead(200, {
+  const json = (status, payload, headers = {}) => {
+    res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      ...headers,
     });
     res.end(JSON.stringify(payload));
     return true;
+  };
+
+  if (!isLocalOnlyRequest(req)) {
+    return json(403, { error: 'Forbidden: the dashboard is accessible only from this computer, without forwarding headers.' });
+  }
+  if (!methods.includes(req.method)) {
+    return json(405, { error: `Method ${req.method} not allowed` }, { Allow: methods.join(', ') });
   }
 
-  res.writeHead(200, {
-    'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:;",
-  });
-  res.end(DASHBOARD_HTML);
-  return true;
+  if (url.pathname === '/dashboard') {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy':
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    });
+    res.end(DASHBOARD_HTML);
+    return true;
+  }
+
+  const session = req.headers[SESSION_HEADER];
+
+  if (url.pathname === '/api/dashboard/ticket') {
+    if (!isBearerValid(req, config.apiKey)) return json(401, { error: 'Invalid or missing Bearer API key.' });
+    return json(200, { ticket: auth.issueTicket() });
+  }
+
+  if (url.pathname === '/api/dashboard/session') {
+    if (req.method === 'DELETE') {
+      auth.closeSession(session);
+      return json(200, { ok: true });
+    }
+    const allowed = isBearerValid(req, config.apiKey) || auth.redeemTicket((await readSmallJson(req)).ticket);
+    return allowed ? json(200, { session: auth.openSession() }) : json(401, { error: 'Invalid key or expired ticket.' });
+  }
+
+  if (!auth.isSessionValid(session)) return json(401, { error: 'Sign in to see the dashboard.' });
+  const wanted = url.searchParams.get('project') || 'active';
+  const projectDir = wanted === 'all' ? undefined : wanted === 'active' ? config.activeProject : wanted;
+  try {
+    return json(200, {
+      ...hubStore.getSnapshot({ projectDir }),
+      audit: audit.readRecent(100),
+      meta: {
+        port: config.port,
+        shellEnabled: config.shellEnabled,
+        activeProject: config.activeProject,
+        allowedRoots: config.allowedRoots,
+      },
+    });
+  } catch (err) {
+    return json(500, { error: err.message });
+  }
 }

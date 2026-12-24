@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod autostart;
 mod backend;
 mod context;
@@ -7,13 +8,17 @@ mod env_config;
 mod hub;
 mod icon;
 mod pipeline;
+mod process;
+mod process_guard;
+mod project;
 mod router;
+mod storage;
 
-use backend::{find_project_root, hide_window, start_http_server, AppEvent, Backend};
-use env_config::{read_config_from_env_file, write_env_config};
-use std::path::Path;
+use backend::{find_project_root, start_http_server, AppEvent, Backend};
+use process::hide_window;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -38,106 +43,134 @@ fn open_external_url(url: &str) {
 }
 
 fn main() {
-    let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
-    let root_dir = find_project_root();
-    let data_dir = root_dir.join("data");
-
-    // Single-instance check: if an instance is already alive, focus it and exit silently.
-    if autostart::try_focus_existing_instance(&data_dir) {
-        return;
+    let has_flag = |flag: &str| std::env::args().skip(1).any(|a| a.eq_ignore_ascii_case(flag));
+    let headless = has_flag("--headless");
+    let result = if headless { run_headless() } else { run_window(has_flag("--minimized")) };
+    if let Err(message) = result {
+        eprintln!("AI Handoff MCP: {}", message);
+        if !headless {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("AI Handoff MCP không mở được")
+                .set_description(&message)
+                .show();
+        }
+        std::process::exit(1);
     }
+}
 
+/// Folder of this installation, or `None` when its app is already open and was asked to come forward.
+fn claim_installation() -> Result<Option<PathBuf>, String> {
+    let root_dir = find_project_root();
+    let data_dir_env = env_config::read_config(&root_dir.join(".env"))?.data_dir_env;
+    let data_dir = env_config::resolve_data_dir(&root_dir, &data_dir_env);
+    Ok((!autostart::try_focus_existing_instance(&data_dir)).then_some(root_dir))
+}
+
+/// Open the local API and note where a second launch can reach it. Returns its port.
+fn open_api(backend: &Arc<Backend>) -> Result<u16, String> {
+    let port = start_http_server(Arc::clone(backend))?;
+    autostart::write_instance_lock(&backend.data_dir, port, &backend.focus_token)?;
+    Ok(port)
+}
+
+/// Work that starts other programs: only once nothing can stop the app from opening any more.
+fn start_background_work(backend: &Arc<Backend>) {
+    let scanner = Arc::clone(backend);
+    thread::spawn(move || scanner.scan_channels());
+    if backend.should_start_server_at_launch() {
+        let backend = Arc::clone(backend);
+        // A failure is shown in the window together with a retry button.
+        thread::spawn(move || backend.start_server());
+    }
+}
+
+fn quit(backend: &Backend) {
+    backend.shutdown();
+    autostart::clear_instance_lock(&backend.data_dir);
+}
+
+/// The app without window, tray icon or dialogs, for automated tests (tests/integration.mjs).
+/// It never writes the Windows start-up entry, the clipboard or a shortcut, and opens no AI app.
+fn run_headless() -> Result<(), String> {
+    let root_dir = claim_installation()?.ok_or("một cửa sổ khác của bản cài này đang mở")?;
+    let (tx, events) = mpsc::channel();
+    let backend = Backend::new(
+        root_dir,
+        true,
+        Box::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    )?;
+    open_api(&backend)?;
+    start_background_work(&backend);
+    for event in events {
+        match event {
+            AppEvent::ToggleServer => backend.toggle_server(),
+            AppEvent::Quit => break,
+            // Dropping a dialog's reply channel answers "nothing picked".
+            _ => {}
+        }
+    }
+    quit(&backend);
+    Ok(())
+}
+
+fn run_window(start_minimized: bool) -> Result<(), String> {
+    let Some(root_dir) = claim_installation()? else {
+        return Ok(());
+    };
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-
     let notify_proxy = proxy.clone();
-    let backend: Arc<Backend> = match Backend::new(
+    let backend = Backend::new(
         root_dir,
-        Box::new(move |ev| {
-            let _ = notify_proxy.send_event(ev);
+        false,
+        Box::new(move |event| {
+            let _ = notify_proxy.send_event(event);
         }),
-    ) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("Fatal init error: {}", err);
-            return;
-        }
-    };
-
-    let port = match start_http_server(Arc::clone(&backend)) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("Fatal HTTP server error: {}", err);
-            return;
-        }
-    };
-
-    let _ = autostart::write_instance_lock(&backend.data_dir, port, &backend.focus_token);
-
-    // First-run Windows autostart registration & conditional silent Local MCP startup
-    let mut cfg = read_config_from_env_file(&backend.env_file);
-    if !cfg.autostart_initialized {
-        let exe_path = backend.preferred_exe_path();
-        if autostart::set_autostart(&exe_path, true).is_ok() {
-            cfg.autostart_initialized = true;
-            let _ = write_env_config(&backend.env_file, &cfg, false);
-        }
-    }
-
-    let has_active_project = cfg
-        .active_project
-        .as_deref()
-        .map(|p| !p.trim().is_empty() && Path::new(p).is_dir())
-        .unwrap_or(false);
-    let should_autostart_server = cfg.autostart_server && has_active_project;
-
-    let win_icon = icon::load_window_icon();
-    let tray_icon_img = icon::load_tray_icon().expect("Failed to create tray icon");
+    )?;
+    let port = open_api(&backend)?;
 
     let window = WindowBuilder::new()
         .with_title("AI Handoff MCP")
         .with_inner_size(LogicalSize::new(1180.0, 820.0))
         .with_min_inner_size(LogicalSize::new(820.0, 560.0))
         .with_visible(!start_minimized)
-        .with_window_icon(win_icon)
+        .with_window_icon(icon::load_window_icon())
         .build(&event_loop)
-        .expect("Failed to create main window");
+        .map_err(|e| format!("Không tạo được cửa sổ: {}", e))?;
 
-    let url = format!("http://127.0.0.1:{}/", port);
-    let _webview = WebViewBuilder::new()
-        .with_url(&url)
+    let webview = WebViewBuilder::new()
+        .with_url(format!("http://127.0.0.1:{}/", port))
         .with_new_window_req_handler(|target_url| {
             open_external_url(&target_url);
             false
         })
         .build(&window)
-        .expect("Failed to build WebView2");
+        .map_err(|e| format!("Không mở được giao diện. Hãy kiểm tra Microsoft Edge WebView2 Runtime. ({})", e))?;
+    if start_minimized {
+        // Not at creation: wry also gives the new page the focus and fails if WebView2 refuses that,
+        // as it may for a hidden page.
+        let _ = webview.set_visible(false);
+    }
 
-    // System Tray Menu
     let tray_menu = Menu::new();
     let item_open = MenuItem::new("Mở cửa sổ", true, None);
     let item_toggle = MenuItem::new("Khởi động Local MCP", true, None);
-    let item_sep = PredefinedMenuItem::separator();
     let item_quit = MenuItem::new("Thoát hẳn", true, None);
-
-    let open_id = item_open.id().clone();
-    let toggle_id = item_toggle.id().clone();
-    let quit_id = item_quit.id().clone();
-
-    let _ = tray_menu.append(&item_open);
-    let _ = tray_menu.append(&item_toggle);
-    let _ = tray_menu.append(&item_sep);
-    let _ = tray_menu.append(&item_quit);
+    let (open_id, toggle_id, quit_id) = (item_open.id().clone(), item_toggle.id().clone(), item_quit.id().clone());
+    let _ = tray_menu.append_items(&[&item_open, &item_toggle, &PredefinedMenuItem::separator(), &item_quit]);
 
     let _tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("AI Handoff MCP")
-        .with_icon(tray_icon_img)
+        .with_icon(icon::load_tray_icon().ok_or("Không đọc được biểu tượng khay hệ thống")?)
         .with_menu_on_left_click(false)
         .build()
-        .expect("Failed to create system tray icon");
+        .map_err(|e| format!("Không tạo được biểu tượng khay hệ thống: {}", e))?;
 
-    // Forward tray menu events into tao event loop
+    // Forward tray events into the window's event loop.
     let menu_proxy = proxy.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == open_id {
@@ -148,40 +181,20 @@ fn main() {
             let _ = menu_proxy.send_event(AppEvent::Quit);
         }
     }));
-
-    // Forward tray icon click / double-click into tao event loop
-    let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
-        TrayIconEvent::DoubleClick {
-            button: MouseButton::Left,
-            ..
-        }
-        | TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } => {
-            let _ = tray_proxy.send_event(AppEvent::ShowWindow);
+        TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+        | TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
+            let _ = proxy.send_event(AppEvent::ShowWindow);
         }
         _ => {}
     }));
 
-    // Auto-start Local MCP server silently ONLY when active_project is already set and exists
-    if should_autostart_server {
-        let b = Arc::clone(&backend);
-        thread::spawn(move || {
-            let _ = b.start_server();
-        });
-    }
-
+    start_background_work(&backend);
+    let mut page_visible = !start_minimized;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-
         match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 // Minimize to System Tray instead of killing the server
                 window.set_visible(false);
             }
@@ -191,53 +204,44 @@ fn main() {
                     window.set_minimized(false);
                     window.set_focus();
                 }
-                AppEvent::ToggleServer => {
-                    if backend.is_server_active() {
-                        let b = Arc::clone(&backend);
-                        thread::spawn(move || {
-                            b.stop_server();
-                        });
-                    } else {
-                        let b = Arc::clone(&backend);
-                        thread::spawn(move || {
-                            let _ = b.start_server();
-                        });
-                    }
-                }
+                AppEvent::ToggleServer => backend.toggle_server(),
                 AppEvent::ServerStateChanged => {
-                    if backend.is_server_active() {
-                        item_toggle.set_text("Dừng Local MCP");
-                    } else {
-                        item_toggle.set_text("Khởi động Local MCP");
-                    }
+                    let active = backend.is_server_active();
+                    item_toggle.set_text(if active { "Dừng Local MCP" } else { "Khởi động Local MCP" });
                 }
-                AppEvent::PickFolder { reply_tx } => {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Chọn thư mục dự án cho AI Handoff MCP")
-                        .set_parent(&window)
-                        .pick_folder();
+                AppEvent::OpenUrl(url) => open_external_url(&url),
+                AppEvent::PickFolder { title, reply_tx } => {
+                    let picked = rfd::FileDialog::new().set_title(title).set_parent(&window).pick_folder();
                     let _ = reply_tx.send(picked);
                 }
-                AppEvent::PickImages { reply_tx } => {
-                    let picked = rfd::FileDialog::new()
+                AppEvent::PickImages { start_dir, reply_tx } => {
+                    let mut dialog = rfd::FileDialog::new()
                         .set_title("Chọn hình ảnh đính kèm")
                         .add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "gif"])
-                        .set_parent(&window)
-                        .pick_files()
-                        .unwrap_or_default();
-                    let _ = reply_tx.send(picked);
+                        .set_parent(&window);
+                    if let Some(dir) = start_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    let _ = reply_tx.send(dialog.pick_files().unwrap_or_default());
                 }
                 AppEvent::Quit => {
-                    autostart::clear_instance_lock(&backend.data_dir);
-                    backend.shutdown();
+                    // Ending a CLI and saving its task can take a moment.
+                    window.set_visible(false);
+                    quit(&backend);
                     *control_flow = ControlFlow::Exit;
                 }
             },
-            Event::LoopDestroyed => {
-                autostart::clear_instance_lock(&backend.data_dir);
-                backend.shutdown();
-            }
+            Event::LoopDestroyed => quit(&backend),
             _ => {}
+        }
+        // Tell the page when nobody can see it, so that it stops asking for updates so often.
+        let visible = window.is_visible() && !window.is_minimized();
+        if visible != page_visible {
+            page_visible = visible;
+            let _ = webview.set_visible(visible);
+            if visible {
+                let _ = webview.focus();
+            }
         }
     });
 }

@@ -1,0 +1,20 @@
+[
+  { "input": "C:\\Projects\\Alpha", "clean": "C:\\Projects\\Alpha", "key": "c:\\projects\\alpha" },
+  { "input": "c:/projects/alpha/", "clean": "c:\\projects\\alpha", "key": "c:\\projects\\alpha" },
+  { "input": "  \"C:\\Projects\\Alpha\\\\\"  ", "clean": "C:\\Projects\\Alpha", "key": "c:\\projects\\alpha" },
+  { "input": "C:\\Projects\\\\Alpha\\.\\src\\..", "clean": "C:\\Projects\\Alpha", "key": "c:\\projects\\alpha" },
+  { "input": "C:\\a\\..\\..\\b", "clean": "C:\\b", "key": "c:\\b" },
+  { "input": "\\\\?\\C:\\Projects\\Alpha", "clean": "C:\\Projects\\Alpha", "key": "c:\\projects\\alpha" },
+  { "input": "\\\\?\\UNC\\Server\\Share\\Dir\\", "clean": "\\\\Server\\Share\\Dir", "key": "\\\\server\\share\\dir" },
+  { "input": "\\\\Server\\Share\\Dir\\..\\Other", "clean": "\\\\Server\\Share\\Other", "key": "\\\\server\\share\\other" },
+  { "input": "D:\\", "clean": "D:\\", "key": "d:\\" },
+  { "input": "D:", "clean": "D:\\", "key": "d:\\" },
+  { "input": "D:/", "clean": "D:\\", "key": "d:\\" },
+  { "input": "C:\\Users\\ADMIN\\Đồ án cơ sở\\Bài 1", "clean": "C:\\Users\\ADMIN\\Đồ án cơ sở\\Bài 1", "key": "c:\\users\\admin\\đồ án cơ sở\\bài 1" },
+  { "input": "C:\\Users\\ADMIN\\C,C++,C#", "clean": "C:\\Users\\ADMIN\\C,C++,C#", "key": "c:\\users\\admin\\c,c++,c#" },
+  { "input": "", "clean": "", "key": "" },
+  { "input": "   ", "clean": "", "key": "" },
+  { "input": "/home/Me/App/", "clean": "/home/Me/App", "key": "/home/Me/App", "platform": "posix" },
+  { "input": "/home/Me/./x/../App", "clean": "/home/Me/App", "key": "/home/Me/App", "platform": "posix" },
+  { "input": "/", "clean": "/", "key": "/", "platform": "posix" }
+]

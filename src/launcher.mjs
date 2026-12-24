@@ -13,13 +13,13 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { joinPathList, splitPathList } from './config.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const ENV_FILE = path.join(ROOT_DIR, '.env');
 const SERVER_FILE = path.join(ROOT_DIR, 'src', 'server.mjs');
-const DATA_DIR = path.join(ROOT_DIR, 'data');
 
 const DEFAULT_PORT = 8123;
 const DEFAULT_COMMAND_TIMEOUT = 30000;
@@ -59,6 +59,7 @@ function parseArgs(argv) {
     yes: false,
     help: false,
     port: null,
+    project: null,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -72,6 +73,10 @@ function parseArgs(argv) {
       opts.yes = true;
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
+    } else if (arg === '--project' && i + 1 < argv.length) {
+      opts.project = argv[++i];
+    } else if (arg.startsWith('--project=')) {
+      opts.project = arg.slice('--project='.length);
     } else if (arg === '--port' && i + 1 < argv.length) {
       const p = Number(argv[++i]);
       if (Number.isInteger(p) && p > 0 && p < 65536) {
@@ -90,7 +95,7 @@ function parseArgs(argv) {
 
 function printHelp() {
   console.log(`
-${C.bold}${C.cyan}AI Handoff MCP — Trình khởi chạy & cấu hình (100% Local-Only)${C.reset}
+${C.bold}${C.cyan}AI Handoff MCP — Trình khởi chạy & cấu hình${C.reset}
 
 Cách dùng:
   node src/launcher.mjs [tùy chọn]
@@ -100,14 +105,16 @@ Cách dùng:
 Tùy chọn:
   --setup         Mở lại trình cấu hình (wizard 2 bước) dù đã có file .env
   --setup-only    Chỉ chạy cấu hình, lưu .env rồi thoát (không bật server)
+  --project <dir> Thư mục dự án mà AI được phép đọc / sửa
   --port <số>     Chỉ định cổng HTTP local (mặc định: 8123)
-  --yes, -y       Chế độ tự động: dùng thiết lập mặc định phát hiện được
+  --yes, -y       Không hỏi lại: dùng cấu hình đã có (hoặc --project)
   --help, -h      Hiển thị hướng dẫn này
 
 Ví dụ:
   .\\start.ps1                                Khởi động Local MCP server (127.0.0.1)
   .\\setup.ps1                                Chạy lại wizard cấu hình
-  node src/launcher.mjs --setup-only --yes   Tạo .env mặc định tự động
+  node src/launcher.mjs --setup-only --yes --project C:\\work\\app
+                                             Tạo .env không cần hỏi
 `);
 }
 
@@ -159,12 +166,9 @@ function uniquePaths(list) {
   return result;
 }
 
-function splitPathList(value) {
-  if (!value) return [];
-  return String(value)
-    .split(/[;,]/)
-    .map((item) => stripQuotes(item))
-    .filter(Boolean);
+/** Folder list from .env, with quotes around single entries removed. */
+function readPathList(value) {
+  return splitPathList(value).map(stripQuotes).filter(Boolean);
 }
 
 /**
@@ -273,77 +277,21 @@ function shortenPath(p) {
 // Auto-detection for Allowed Roots & Sensitive Deny Paths
 // ---------------------------------------------------------------------------
 
+/** Folders to suggest in step 1. Nothing is granted unless the user picks it or picked it before. */
 function detectCandidateRoots(existingRoots = []) {
   const home = os.homedir();
-  const preferredNames = ['Projects', 'Code', 'Workspace', 'Workspaces', 'dev', 'Dev', 'repos', 'Source'];
-  const generalNames = ['Documents', 'Desktop', 'Downloads'];
-  const candidates = [];
-
-  const pushIfDir = (dirPath, defaultSelected, label) => {
-    if (!dirPath || !dirExists(dirPath)) return;
-    candidates.push({ path: path.resolve(dirPath), defaultSelected, label });
-  };
-
-  for (const name of preferredNames) {
-    pushIfDir(path.join(home, name), true, name);
-  }
-  for (const name of generalNames) {
-    pushIfDir(path.join(home, name), false, name);
-  }
-
-  // OneDrive folders
-  const oneDriveRoots = uniquePaths([
-    process.env.OneDrive,
-    process.env.OneDriveConsumer,
-    process.env.OneDriveCommercial,
-    path.join(home, 'OneDrive'),
-  ]);
-  for (const od of oneDriveRoots) {
-    if (!dirExists(od)) continue;
-    pushIfDir(od, false, 'OneDrive');
-    pushIfDir(path.join(od, 'Documents'), false, 'OneDrive/Documents');
-    pushIfDir(path.join(od, 'Desktop'), false, 'OneDrive/Desktop');
-    pushIfDir(path.join(od, 'Projects'), true, 'OneDrive/Projects');
-  }
-
-  // Deduplicate keeping first occurrence (so preferred flags win)
-  const map = new Map();
-  for (const item of candidates) {
-    const k = normalizeKey(item.path);
-    if (!map.has(k)) {
-      map.set(k, item);
-    }
-  }
-
-  // Include any previously configured roots
-  const existingKeys = new Set(existingRoots.map(normalizeKey));
-  for (const r of existingRoots) {
-    const resolved = path.resolve(r);
-    const k = normalizeKey(resolved);
-    if (!map.has(k)) {
-      map.set(k, { path: resolved, defaultSelected: true, label: path.basename(resolved) || resolved });
-    }
-  }
-
-  const list = Array.from(map.values()).map((item) => ({
-    path: item.path,
-    selected: existingRoots.length > 0 ? existingKeys.has(normalizeKey(item.path)) : item.defaultSelected,
-    exists: dirExists(item.path),
+  const names = ['Projects', 'Code', 'Workspace', 'Workspaces', 'dev', 'repos', 'Source', 'Documents', 'Desktop'];
+  const oneDrive = uniquePaths([process.env.OneDrive, process.env.OneDriveConsumer, process.env.OneDriveCommercial]);
+  const suggestions = [
+    ...names.map((name) => path.join(home, name)),
+    ...oneDrive.flatMap((od) => [path.join(od, 'Projects'), path.join(od, 'Documents')]),
+  ].filter(dirExists);
+  const chosen = new Set(existingRoots.map(normalizeKey));
+  return uniquePaths([...existingRoots, ...suggestions]).map((p) => ({
+    path: p,
+    selected: chosen.has(normalizeKey(p)),
+    exists: dirExists(p),
   }));
-
-  // Ensure at least one default is selected when creating fresh config
-  if (list.length > 0 && !list.some((x) => x.selected)) {
-    const docs = list.find((x) => normalizeKey(x.path) === normalizeKey(path.join(home, 'Documents')));
-    if (docs) {
-      docs.selected = true;
-    } else {
-      list[0].selected = true;
-    }
-  } else if (list.length === 0) {
-    list.push({ path: home, selected: true, exists: true });
-  }
-
-  return list;
 }
 
 function detectSensitiveDenyPaths(existingDeny = []) {
@@ -496,13 +444,20 @@ function backupEnvIfExists() {
   return backupPath;
 }
 
-function saveEnvConfig(cfg) {
+const MANAGED_KEYS = [
+  'MCP_TRANSPORT', 'PORT', 'MCP_PORT', 'MCP_HOST', 'MCP_API_KEY', 'MCP_NO_AUTH', 'MCP_ACTIVE_PROJECT', 'MCP_EXTRA_ROOTS',
+  'MCP_ALLOWED_ROOTS', 'MCP_DENY_PATHS', 'MCP_ENABLE_SHELL', 'MCP_COMMAND_TIMEOUT', 'MCP_MAX_OUTPUT', 'MCP_CONFIG_VERSION',
+];
+
+function saveEnvConfig(cfg, existingEnv = {}) {
   const backupPath = backupEnvIfExists();
   const denyList = uniquePaths([ENV_FILE, ...(cfg.denyPaths || [])]);
-  const allowedList = uniquePaths(cfg.allowedRoots || []);
+  const [project, ...extras] = uniquePaths([cfg.activeProject, ...cfg.allowedRoots]);
+  // Settings written by the desktop app or by hand are carried over as they are.
+  const others = Object.entries(existingEnv).filter(([key]) => !MANAGED_KEYS.includes(key));
 
   const lines = [
-    '# AI Handoff MCP — File cấu hình 100% Local-Only (được tạo bởi src/launcher.mjs)',
+    '# AI Handoff MCP — File cấu hình (được tạo bởi src/launcher.mjs)',
     '# Cảnh báo: KHÔNG chia sẻ file này hoặc đưa lên Git công khai.',
     '',
     'MCP_TRANSPORT=http',
@@ -511,17 +466,21 @@ function saveEnvConfig(cfg) {
     '',
     '# Khóa xác thực Bearer (giữ bí mật)',
     `MCP_API_KEY=${formatEnvValue(cfg.apiKey)}`,
-    'MCP_NO_AUTH=false',
     '',
-    '# Sandbox thư mục (phân tách bằng dấu phẩy)',
-    `MCP_ALLOWED_ROOTS=${formatEnvValue(allowedList.join(','))}`,
-    `MCP_DENY_PATHS=${formatEnvValue(denyList.join(','))}`,
+    '# Dự án đang mở và các thư mục cấp thêm quyền. AI chỉ đọc / sửa file trong các thư mục này.',
+    `MCP_ACTIVE_PROJECT=${formatEnvValue(project)}`,
+    `MCP_EXTRA_ROOTS=${formatEnvValue(joinPathList(extras))}`,
+    '# Bản ghi lại quyền đang áp dụng cho phiên bản cũ. Muốn cấp thêm, sửa MCP_EXTRA_ROOTS.',
+    `MCP_ALLOWED_ROOTS=${formatEnvValue(joinPathList([project, ...extras]))}`,
+    `MCP_DENY_PATHS=${formatEnvValue(joinPathList(denyList))}`,
     '',
-    '# Thực thi lệnh shell',
+    '# Lệnh shell chạy với toàn bộ quyền của tài khoản Windows, không bị giới hạn trong thư mục dự án',
     `MCP_ENABLE_SHELL=${cfg.shellEnabled ? 'true' : 'false'}`,
     `MCP_COMMAND_TIMEOUT=${cfg.commandTimeout || DEFAULT_COMMAND_TIMEOUT}`,
     `MCP_MAX_OUTPUT=${cfg.maxOutput || DEFAULT_MAX_OUTPUT}`,
-    ...(cfg.activeProject ? ['', `MCP_ACTIVE_PROJECT=${formatEnvValue(cfg.activeProject)}`] : []),
+    '',
+    'MCP_CONFIG_VERSION=2',
+    ...(others.length > 0 ? ['', '# Thiết lập khác', ...others.map(([k, v]) => `${k}=${formatEnvValue(v)}`)] : []),
     '',
   ];
 
@@ -733,14 +692,25 @@ async function runDenyPathsEditor(denyItems) {
 }
 
 async function runSetupWizard(existingEnv, cliOpts) {
-  const existingRoots = splitPathList(existingEnv.MCP_ALLOWED_ROOTS);
-  const existingDeny = splitPathList(existingEnv.MCP_DENY_PATHS);
+  const requested = cliOpts.project ? expandUserPath(cliOpts.project) : '';
+  if (requested && !dirExists(requested)) {
+    throw new Error(`Thư mục dự án không tồn tại: ${requested}`);
+  }
+  let project = requested || existingEnv.MCP_ACTIVE_PROJECT || '';
+  // Same rule as the server: with an open project, only MCP_EXTRA_ROOTS adds folders to it.
+  const existingRoots = uniquePaths([
+    project,
+    ...readPathList(existingEnv.MCP_EXTRA_ROOTS),
+    ...(existingEnv.MCP_ACTIVE_PROJECT ? [] : readPathList(existingEnv.MCP_ALLOWED_ROOTS)),
+  ]);
+  const existingDeny = readPathList(existingEnv.MCP_DENY_PATHS);
 
   const rootItems = detectCandidateRoots(existingRoots);
   const denyItems = detectSensitiveDenyPaths(existingDeny);
+  const isProject = (p) => Boolean(project) && normalizeKey(p) === normalizeKey(project);
 
-  let shellEnabled = parseBool(existingEnv.MCP_ENABLE_SHELL, true);
-  const activeProject = existingEnv.MCP_ACTIVE_PROJECT || '';
+  // v1.0.0 wrote "true" without asking, so in its .env the value is not a decision by the user.
+  let shellEnabled = Number(existingEnv.MCP_CONFIG_VERSION) >= 2 && parseBool(existingEnv.MCP_ENABLE_SHELL, false);
 
   const envPort = Number(existingEnv.PORT || existingEnv.MCP_PORT);
   const preferredPort = cliOpts.port || (Number.isInteger(envPort) && envPort > 0 ? envPort : DEFAULT_PORT);
@@ -750,27 +720,28 @@ async function runSetupWizard(existingEnv, cliOpts) {
   const commandTimeout = Number(existingEnv.MCP_COMMAND_TIMEOUT) || DEFAULT_COMMAND_TIMEOUT;
   const maxOutput = Number(existingEnv.MCP_MAX_OUTPUT) || DEFAULT_MAX_OUTPUT;
 
+  const buildResult = (allowedRoots) => ({
+    cancelled: false,
+    config: {
+      port,
+      shellEnabled,
+      apiKey,
+      activeProject: project || allowedRoots[0],
+      allowedRoots,
+      denyPaths: uniquePaths([ENV_FILE, ...denyItems.filter((x) => x.selected).map((x) => x.path)]),
+      commandTimeout,
+      maxOutput,
+    },
+  });
+
   const nonInteractive = cliOpts.yes || !process.stdin.isTTY || !process.stdout.isTTY;
 
   if (nonInteractive) {
     const selectedRoots = rootItems.filter((x) => x.selected).map((x) => x.path);
-    const selectedDeny = uniquePaths([
-      ENV_FILE,
-      ...denyItems.filter((x) => x.selected).map((x) => x.path),
-    ]);
-    return {
-      cancelled: false,
-      config: {
-        port,
-        shellEnabled,
-        apiKey,
-        allowedRoots: selectedRoots.length > 0 ? selectedRoots : [os.homedir()],
-        denyPaths: selectedDeny,
-        commandTimeout,
-        maxOutput,
-        activeProject,
-      },
-    };
+    if (selectedRoots.length === 0) {
+      throw new Error('Chưa có thư mục dự án. Hãy thêm --project <đường dẫn thư mục>.');
+    }
+    return buildResult(selectedRoots);
   }
 
   hideCursor();
@@ -781,8 +752,8 @@ async function runSetupWizard(existingEnv, cliOpts) {
     while (true) {
       clearScreen();
       const lines = [
-        `${C.bold}Chọn các thư mục AI được phép đọc / sửa file${C.reset}`,
-        `${C.gray}Chỉ những thư mục được đánh dấu [x] mới truy cập được qua MCP.${C.reset}`,
+        `${C.bold}Chọn thư mục dự án (★) và các thư mục cấp thêm${C.reset}`,
+        `${C.gray}AI chỉ đọc / sửa file trong những thư mục được đánh dấu [x].${C.reset}`,
         '',
       ];
 
@@ -794,7 +765,8 @@ async function runSetupWizard(existingEnv, cliOpts) {
         const label = shortenPath(item.path);
         const text = active ? `${C.bold}${C.white}${label}${C.reset}` : label;
         const warn = item.exists ? '' : ` ${C.yellow}(chưa tồn tại)${C.reset}`;
-        lines.push(`${pointer} ${box} ${text}${warn}`);
+        const star = item.selected && isProject(item.path) ? ` ${C.yellow}★ dự án${C.reset}` : '';
+        lines.push(`${pointer} ${box} ${text}${star}${warn}`);
       }
 
       lines.push('');
@@ -803,7 +775,7 @@ async function runSetupWizard(existingEnv, cliOpts) {
         lines.push('');
       }
       lines.push(
-        `${C.gray}↑/↓: Di chuyển  •  Space: Chọn/Bỏ  •  A: Thêm thư mục  •  Enter: Tiếp tục  •  Q: Thoát${C.reset}`
+        `${C.gray}↑/↓: Di chuyển  •  Space: Chọn/Bỏ  •  M: Đặt làm dự án  •  A: Thêm  •  Enter: Tiếp  •  Q: Thoát${C.reset}`
       );
 
       drawBox(lines, 'Bước 1/2 • Thư mục được phép', C.cyan);
@@ -817,8 +789,11 @@ async function runSetupWizard(existingEnv, cliOpts) {
         cursor1 = (cursor1 - 1 + rootItems.length) % rootItems.length;
       } else if (key.name === 'down' || str === 'j') {
         cursor1 = (cursor1 + 1) % rootItems.length;
-      } else if (key.name === 'space' || str === ' ') {
+      } else if (rootItems.length > 0 && (key.name === 'space' || str === ' ')) {
         rootItems[cursor1].selected = !rootItems[cursor1].selected;
+      } else if (rootItems.length > 0 && str.toLowerCase() === 'm') {
+        rootItems[cursor1].selected = true;
+        project = rootItems[cursor1].path;
       } else if (str.toLowerCase() === 'a') {
         console.log('');
         const rawInput = await askLine(`${C.cyan}Nhập đường dẫn thư mục (hỗ trợ ~, có thể dán kèm ngoặc kép): ${C.reset}`);
@@ -847,10 +822,12 @@ async function runSetupWizard(existingEnv, cliOpts) {
           notice1 = `Đã thêm thư mục: ${shortenPath(resolved)}`;
         }
       } else if (key.name === 'return') {
-        if (!rootItems.some((x) => x.selected)) {
+        const selected = rootItems.filter((x) => x.selected);
+        if (selected.length === 0) {
           notice1 = 'Vui lòng chọn ít nhất 1 thư mục trước khi tiếp tục.';
           continue;
         }
+        if (!selected.some((x) => isProject(x.path))) project = selected[0].path;
         break;
       }
     }
@@ -869,7 +846,7 @@ async function runSetupWizard(existingEnv, cliOpts) {
       {
         id: 'shell',
         key: 'S',
-        label: `Chạy lệnh Shell (MCP_ENABLE_SHELL): ${shellEnabled ? `${C.green}BẬT${C.reset}` : `${C.yellow}TẮT${C.reset}`}`,
+        label: `Lệnh Shell với toàn quyền tài khoản: ${shellEnabled ? `${C.yellow}BẬT${C.reset}` : `${C.green}TẮT${C.reset}`}`,
       },
       {
         id: 'deny',
@@ -896,10 +873,10 @@ async function runSetupWizard(existingEnv, cliOpts) {
         `${C.bold}Kiểm tra lại cấu hình trước khi lưu vào .env${C.reset}`,
         '',
         `${C.cyan}Thư mục AI được phép (${selectedRoots.length}):${C.reset}`,
-        ...selectedRoots.slice(0, 5).map((r) => `  • ${shortenPath(r)}`),
+        ...selectedRoots.slice(0, 5).map((r) => `  • ${shortenPath(r)}${isProject(r) ? ' ★ dự án' : ''}`),
         ...(selectedRoots.length > 5 ? [`  • ${C.gray}... và ${selectedRoots.length - 5} thư mục khác${C.reset}`] : []),
         '',
-        `${C.cyan}Chế độ:${C.reset} 100% Local-Only (127.0.0.1:${port})`,
+        `${C.cyan}Địa chỉ:${C.reset} 127.0.0.1:${port} (chỉ máy này kết nối được)`,
         `${C.cyan}Bearer Key:${C.reset} ${existingEnv.MCP_API_KEY ? 'Giữ nguyên key cũ' : 'Tự tạo mới (32 bytes random)'}`,
         '',
         `${C.bold}Tùy chỉnh:${C.reset}`,
@@ -967,32 +944,22 @@ async function runSetupWizard(existingEnv, cliOpts) {
           }
         }
       } else if (actionId === 'back') {
+        const others = selectedRoots.filter((r) => !isProject(r));
         return runSetupWizard(
           {
             ...existingEnv,
             PORT: String(port),
-            MCP_ALLOWED_ROOTS: selectedRoots.join(','),
-            MCP_DENY_PATHS: uniquePaths([ENV_FILE, ...denyItems.filter((x) => x.selected).map((x) => x.path)]).join(','),
+            MCP_ACTIVE_PROJECT: project,
+            MCP_EXTRA_ROOTS: joinPathList(others),
+            MCP_DENY_PATHS: joinPathList(uniquePaths([ENV_FILE, ...denyItems.filter((x) => x.selected).map((x) => x.path)])),
             MCP_ENABLE_SHELL: String(shellEnabled),
+            MCP_CONFIG_VERSION: '2',
             MCP_API_KEY: apiKey,
-            MCP_ACTIVE_PROJECT: activeProject,
           },
-          cliOpts
+          { ...cliOpts, project: null }
         );
       } else if (actionId === 'save') {
-        return {
-          cancelled: false,
-          config: {
-            port,
-            shellEnabled,
-            apiKey,
-            allowedRoots: selectedRoots,
-            denyPaths: uniquePaths([ENV_FILE, ...denyItems.filter((x) => x.selected).map((x) => x.path)]),
-            commandTimeout,
-            maxOutput,
-            activeProject,
-          },
-        };
+        return buildResult(selectedRoots);
       }
     }
   } finally {
@@ -1090,7 +1057,7 @@ process.on('exit', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Ready Box display (100% Local-Only)
+// Ready Box display
 // ---------------------------------------------------------------------------
 
 function printReadyBox({ port, apiKey, shellEnabled, allowedRoots, denyPaths }) {
@@ -1102,20 +1069,22 @@ function printReadyBox({ port, apiKey, shellEnabled, allowedRoots, denyPaths }) 
     `  URL:    ${C.bold}${C.cyan}${localMcpUrl}${C.reset}`,
     `  Header: ${C.white}Authorization: Bearer ${apiKey}${C.reset}`,
     '',
-    `${C.bold}● LOCAL DASHBOARD (chỉ máy bạn mở được — loopback 127.0.0.1)${C.reset}`,
+    `${C.bold}● LOCAL DASHBOARD (chỉ máy này mở được, cần Bearer key để mở khóa)${C.reset}`,
     `  ${C.green}${dashboardUrl}${C.reset}`,
     '',
     `${C.bold}● TRẠNG THÁI & BẢO MẬT${C.reset}`,
-    `  Shell: ${shellEnabled ? `${C.green}BẬT${C.reset}` : `${C.yellow}TẮT${C.reset}`}  •  Thư mục cho phép: ${C.bold}${allowedRoots.length}${C.reset}  •  Đường dẫn chặn: ${C.bold}${denyPaths.length}${C.reset}`,
+    `  Shell: ${shellEnabled ? `${C.yellow}BẬT${C.reset}` : `${C.green}TẮT${C.reset}`}  •  Thư mục cho phép: ${C.bold}${allowedRoots.length}${C.reset}  •  Đường dẫn chặn: ${C.bold}${denyPaths.length}${C.reset}`,
     `  ${C.yellow}⚠${C.reset} Không chia sẻ Bearer key cho người khác.`,
-    `  • Muốn tắt chạy lệnh shell: sửa ${C.bold}MCP_ENABLE_SHELL=false${C.reset} trong .env rồi chạy lại.`,
+    ...(shellEnabled
+      ? [`  ${C.yellow}⚠${C.reset} Lệnh shell chạy với toàn quyền tài khoản của bạn. Tắt: ${C.bold}MCP_ENABLE_SHELL=false${C.reset}.`]
+      : []),
     `  • File bàn giao tự động: ${C.cyan}${path.join('data', 'HANDOFF.md')}${C.reset}`,
     `  • Xem hướng dẫn đầy đủ: ${C.cyan}HUONG-DAN.md${C.reset}`,
     `  • Nhấn ${C.bold}Ctrl+C${C.reset} để dừng server.`,
   ];
 
   console.log('');
-  drawBox(lines, 'AI Handoff MCP • Local-Only Sẵn sàng', C.green);
+  drawBox(lines, 'AI Handoff MCP • Sẵn sàng', C.green);
   console.log('');
 }
 
@@ -1140,7 +1109,7 @@ async function main() {
       process.exit(0);
     }
 
-    const { backupPath } = saveEnvConfig(wizardResult.config);
+    const { backupPath } = saveEnvConfig(wizardResult.config, envMap);
     console.log(`${C.green}[✓] Đã lưu cấu hình vào: ${ENV_FILE}${C.reset}`);
     if (backupPath) {
       console.log(`${C.gray}    (Đã sao lưu .env cũ tại: ${path.basename(backupPath)})${C.reset}`);
@@ -1154,15 +1123,15 @@ async function main() {
     envMap = parseEnvFile(ENV_FILE);
   }
 
-  // Ensure data directory exists
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-
   const port = cliOpts.port || Number(envMap.PORT || envMap.MCP_PORT) || DEFAULT_PORT;
   const host = envMap.MCP_HOST || '127.0.0.1';
-  const shellEnabled = parseBool(envMap.MCP_ENABLE_SHELL, true);
+  const shellEnabled = parseBool(envMap.MCP_ENABLE_SHELL, false);
   const apiKey = envMap.MCP_API_KEY || '';
-  const allowedRoots = splitPathList(envMap.MCP_ALLOWED_ROOTS);
-  const denyPaths = uniquePaths([ENV_FILE, ...splitPathList(envMap.MCP_DENY_PATHS)]);
+  const allowedRoots = uniquePaths([
+    ...(envMap.MCP_ACTIVE_PROJECT ? [envMap.MCP_ACTIVE_PROJECT] : readPathList(envMap.MCP_ALLOWED_ROOTS)),
+    ...readPathList(envMap.MCP_EXTRA_ROOTS),
+  ]);
+  const denyPaths = uniquePaths([ENV_FILE, ...readPathList(envMap.MCP_DENY_PATHS)]);
 
   // Verify port availability before spawning server
   const portFree = await isPortFree(port, host);

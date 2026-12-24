@@ -105,12 +105,12 @@ if (-not (Test-Path -LiteralPath $sdkPath)) {
         Write-Host '[x] Không tìm thấy npm. Hãy cài lại Node.js LTS từ https://nodejs.org/' -ForegroundColor Red
         exit 1
     }
-    Write-Host '[*] Chưa có node_modules\@modelcontextprotocol\sdk. Đang chạy npm install --omit=dev...' -ForegroundColor Cyan
+    Write-Host '[*] Chưa có node_modules\@modelcontextprotocol\sdk. Đang chạy npm ci --omit=dev...' -ForegroundColor Cyan
     Push-Location -LiteralPath $ScriptRoot
     try {
-        & $npmCmd.Source install --omit=dev
+        & $npmCmd.Source ci --omit=dev --ignore-scripts
         if ($LASTEXITCODE -ne 0) {
-            Write-Host ("[x] npm install thất bại (mã lỗi {0})." -f $LASTEXITCODE) -ForegroundColor Red
+            Write-Host ("[x] npm ci thất bại (mã lỗi {0})." -f $LASTEXITCODE) -ForegroundColor Red
             exit $LASTEXITCODE
         }
     } finally {

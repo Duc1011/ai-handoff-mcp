@@ -2,6 +2,42 @@
 
 All notable changes to **AI Handoff MCP** are documented in this file.
 
+## [1.0.1] - 2026-12-24
+
+Fixes the five problems found in the review of v1.0.0 and narrows what an AI can reach by default.
+
+### Fixed
+- **Shared history**: the desktop app, the HTTP server and every `stdio` server now read and write one `hub.json`. Each change runs under a cross-process lock on the latest version, so nothing is overwritten and cleared history does not come back.
+- **Folder access**: opening another project removes access to the previous one, also for clients that are already connected. Earlier projects are kept in a recent list that grants nothing.
+- **Project history**: tasks, briefs and notes now belong to a project, like checkpoints. A project without a checkpoint gets `null` instead of another project's checkpoint.
+- **One handoff, one task**: a CLI run works on the task of its handoff and closes it as done, failed or cancelled, including on timeout, stop, app exit and when no channel opens.
+- A damaged or missing `hub.json` is reported and left alone instead of being replaced by an empty history. The last good copy can be restored from the app.
+- `MCP_DATA_DIR` is respected by the desktop app as well.
+- Folder names that contain a comma or semicolon no longer split in `.env`.
+- CLIs installed below a folder with accented letters, such as a Vietnamese user name, are found.
+
+### Changed
+- **Shell off by default.** Turning it on asks for confirmation and explains that commands run with all rights of the Windows account. Commands receive a short list of environment variables (`MCP_SHELL_ENV_ALLOW` adds more).
+- The server refuses to start with a host other than loopback, without authentication, with the sample key, or without a project folder. It no longer falls back to the home folder.
+- **Audit log** keeps tool, time, status, paths and ids only. Full arguments are optional (`MCP_AUDIT_DETAIL`). The log rotates at 2 MB.
+- **Dashboard** needs a sign-in. The desktop app opens it with a one-time ticket.
+- A leftover server is stopped only when its process id, creation time and installation match and its app is gone. Any other program on the port is named and left running.
+- Starting with Windows is registered only when the user turns it on.
+- "Project selected" and "MCP ready" are shown separately, with a retry button.
+- Pictures are checked when picked. Those the AI could not open are pointed out and left out of the message.
+- The app starts no helper programs while polling, reads logs from the end, and polls every 30 seconds while hidden.
+
+### Added
+- Extra folders can be granted and removed in the app. They are listed there and dropped when the project changes.
+- Dialogs to assign records from v1.0.0 to a project and to clear one project or everything.
+- `tests/integration.mjs`: end-to-end cases with the real desktop app (`--headless`), HTTP and `stdio` clients and stand-in CLIs. The CLIs installed on the computer are kept out of reach.
+- `npm run release` builds from a clean folder with `npm ci` and `cargo build --locked`, checks the ZIP and runs the end-to-end cases on it. CI does the same on Windows.
+
+### Upgrade notes
+- `.env`, `hub.json` and `HANDOFF.md` are backed up before the first change. Ids, text, status and times stay as they were.
+- Tasks, notes and briefs from v1.0.0 stay unassigned, and hidden from AIs, until you assign them to a project.
+- Restart AI apps that use the `stdio` server, so that no v1.0.0 server keeps running.
+
 ## [1.0.0] - 2026-12-23
 
 Initial public release of the **v4 100% Local-Only 4-Pillar** architecture (**Local MCP · CLI · Checkpoint · Audit Log**).

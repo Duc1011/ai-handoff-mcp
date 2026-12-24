@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,23 +6,16 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createAuditLogger } from './audit.mjs';
-import { loadConfig } from './config.mjs';
-import { handleDashboardRequest } from './dashboard.mjs';
+import { assertUsableProject } from './config.mjs';
+import { createDashboardAuth, handleDashboardRequest, isBearerValid } from './dashboard.mjs';
 import { createHubStore } from './hub-store.mjs';
-import { createSandbox } from './sandbox.mjs';
+import { createRuntime } from './runtime.mjs';
 import { registerFsTools } from './tools-fs.mjs';
 import { registerHubTools } from './tools-hub.mjs';
 import { registerShellTools } from './tools-shell.mjs';
 
 const SERVER_NAME = 'ai-handoff-mcp';
-const SERVER_VERSION = '1.0.0';
-
-function timingSafeStringEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
-  const hashA = createHash('sha256').update(a, 'utf8').digest();
-  const hashB = createHash('sha256').update(b, 'utf8').digest();
-  return timingSafeEqual(hashA, hashB);
-}
+const SERVER_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   if (res.headersSent) return;
@@ -45,61 +38,48 @@ function setCorsHeaders(res) {
   res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
 }
 
-function extractBearerToken(req) {
-  const authHeader = req.headers?.authorization;
-  if (typeof authHeader !== 'string') return '';
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : '';
-}
-
-function isAuthorized(req, config) {
-  if (config.noAuth) return { ok: true };
-
-  if (!config.apiKey) {
-    return {
-      ok: false,
-      reason: 'Auth is enabled but MCP_API_KEY is not configured.',
-    };
-  }
-
-  const bearerToken = extractBearerToken(req);
-  if (bearerToken && timingSafeStringEqual(bearerToken, config.apiKey)) {
-    return { ok: true };
-  }
-
-  return { ok: false, reason: 'Invalid or missing Bearer API key.' };
-}
-
-export function createMcpServer({ sandbox, audit, hubStore, config }) {
-  const server = new McpServer({
-    name: SERVER_NAME,
-    version: SERVER_VERSION,
-  });
-  registerHubTools(server, { hubStore, audit });
-  registerFsTools(server, { sandbox, audit, config });
-  registerShellTools(server, { sandbox, audit, config });
+/**
+ * One MCP server with all tools. Every call first picks up changes to .env, so a long-running
+ * stdio server follows project switches and permission changes made in the desktop app.
+ */
+export function createMcpServer({ runtime, audit, hubStore }) {
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+  const tools = {
+    tool: (name, description, schema, handler) =>
+      server.tool(name, description, schema, async (args, extra) => {
+        const problem = runtime.refresh();
+        if (problem) {
+          return { isError: true, content: [{ type: 'text', text: `[INVALID_CONFIG] ${problem}` }] };
+        }
+        return handler(args, extra);
+      }),
+  };
+  const { config, sandbox } = runtime.live;
+  registerHubTools(tools, { hubStore, audit, config });
+  registerFsTools(tools, { sandbox, audit, config });
+  registerShellTools(tools, { sandbox, audit, config });
   return server;
 }
 
 export async function startServer(argv = process.argv.slice(2)) {
-  const config = loadConfig(argv);
-  const sandbox = createSandbox(config);
-  const audit = createAuditLogger(config.dataDir);
+  const runtime = createRuntime(argv);
+  const { config } = runtime;
+  assertUsableProject(config);
+  const audit = createAuditLogger(config.dataDir, { detail: () => runtime.config.auditDetail });
   const hubStore = createHubStore(config.dataDir);
+  const access = `project: ${config.activeProject || '(none)'} | folders: ${config.allowedRoots.length} | shell: ${config.shellEnabled ? 'on' : 'off'}`;
 
   if (config.transport === 'stdio') {
-    const mcpServer = createMcpServer({ sandbox, audit, hubStore, config });
+    const mcpServer = createMcpServer({ runtime, audit, hubStore });
     const transport = new StdioServerTransport();
     await mcpServer.connect(transport);
-    console.error(`[${SERVER_NAME}] Running on stdio (roots: ${sandbox.allowedRoots.length}, shell: ${config.shellEnabled ? 'on' : 'off'})`);
+    console.error(`[${SERVER_NAME}] v${SERVER_VERSION} running on stdio | ${access}`);
     return { config, mcpServer, transport };
   }
 
-  if (!config.noAuth && !config.apiKey) {
-    console.error(
-      `[${SERVER_NAME}] WARNING: Auth is enabled but MCP_API_KEY is empty. All MCP requests will be rejected with 401.`
-    );
-  }
+  const dashboardAuth = createDashboardAuth();
+  // Lets the desktop app tell its own server from anything else that answers on this port.
+  const instanceId = process.env.AHM_INSTANCE_ID;
 
   const httpServer = http.createServer(async (req, res) => {
     try {
@@ -119,12 +99,15 @@ export async function startServer(argv = process.argv.slice(2)) {
           name: SERVER_NAME,
           version: SERVER_VERSION,
           transport: 'http',
+          ...(instanceId ? { instanceId, pid: process.pid } : {}),
         });
         return;
       }
 
-      // Local-only dashboard (must run BEFORE auth check; guarded by isLocalOnlyRequest)
-      if (handleDashboardRequest(req, res, { hubStore, audit, config })) {
+      runtime.refresh();
+
+      // Local-only dashboard with its own sign-in
+      if (await handleDashboardRequest(req, res, { hubStore, audit, config: runtime.config, auth: dashboardAuth })) {
         return;
       }
 
@@ -143,14 +126,13 @@ export async function startServer(argv = process.argv.slice(2)) {
         return;
       }
 
-      const auth = isAuthorized(req, config);
-      if (!auth.ok) {
+      if (!isBearerValid(req, runtime.config.apiKey)) {
         sendJson(
           res,
           401,
           {
             jsonrpc: '2.0',
-            error: { code: -32001, message: `Unauthorized: ${auth.reason}` },
+            error: { code: -32001, message: 'Unauthorized: Invalid or missing Bearer API key.' },
             id: null,
           },
           { 'WWW-Authenticate': 'Bearer realm="ai-handoff-mcp"' }
@@ -172,7 +154,7 @@ export async function startServer(argv = process.argv.slice(2)) {
         return;
       }
 
-      const mcpServer = createMcpServer({ sandbox, audit, hubStore, config });
+      const mcpServer = createMcpServer({ runtime, audit, hubStore });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,
@@ -211,16 +193,10 @@ export async function startServer(argv = process.argv.slice(2)) {
     });
   });
 
-  const authMode = config.noAuth
-    ? 'disabled (--no-auth)'
-    : `enabled (bearer:${config.apiKey ? 'set' : 'empty'})`;
-
   console.error(
     `[${SERVER_NAME}] v${SERVER_VERSION} listening on http://${config.host}:${config.port} (mcp: /mcp, /, dashboard: /dashboard, health: /health)`
   );
-  console.error(
-    `[${SERVER_NAME}] auth: ${authMode} | shell: ${config.shellEnabled ? 'enabled' : 'disabled'} | roots: ${sandbox.allowedRoots.length} | denied: ${sandbox.deniedPaths.length}`
-  );
+  console.error(`[${SERVER_NAME}] auth: bearer key | ${access}`);
 
   const shutdown = () => {
     httpServer.close(() => {
@@ -237,7 +213,7 @@ export async function startServer(argv = process.argv.slice(2)) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   startServer().catch((err) => {
-    console.error(`[${SERVER_NAME}] Fatal startup error:`, err);
+    console.error(`[${SERVER_NAME}] Cannot start:`, err?.code === 'INVALID_CONFIG' ? err.message : err);
     process.exit(1);
   });
 }

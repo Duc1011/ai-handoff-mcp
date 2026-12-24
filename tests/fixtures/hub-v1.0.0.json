@@ -1,0 +1,112 @@
+{
+  "brief": {
+    "title": "Dự án mẫu",
+    "goal": "Bàn giao giữa các AI",
+    "rules": "- Viết tiếng Việt",
+    "updatedBy": "claude",
+    "updatedAt": "2026-12-23T16:53:42.520Z"
+  },
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Phân tích yêu cầu",
+      "fromAi": "user",
+      "toAi": "claude",
+      "status": "done",
+      "priority": "high",
+      "summaryDone": "",
+      "filesChanged": [],
+      "nextSteps": "Đọc README",
+      "openQuestions": "",
+      "resultSummary": "Có 3 module",
+      "completedBy": "claude",
+      "notes": [
+        {
+          "author": "claude",
+          "note": "Claimed by claude",
+          "ts": "2026-12-23T16:53:42.568Z"
+        },
+        {
+          "author": "claude",
+          "note": "Đã đọc xong",
+          "ts": "2026-12-23T16:53:42.584Z"
+        }
+      ],
+      "createdAt": "2026-12-23T16:53:42.524Z",
+      "updatedAt": "2026-12-23T16:53:42.601Z",
+      "claimedAt": "2026-12-23T16:53:42.568Z",
+      "completedAt": "2026-12-23T16:53:42.601Z"
+    },
+    {
+      "id": 2,
+      "title": "Viết module lưu trữ",
+      "fromAi": "claude",
+      "toAi": "chatgpt",
+      "status": "pending",
+      "priority": "normal",
+      "summaryDone": "Đã có thiết kế",
+      "filesChanged": [
+        "src/store.js"
+      ],
+      "nextSteps": "",
+      "openQuestions": "Dùng JSON hay SQLite?",
+      "resultSummary": "",
+      "completedBy": "",
+      "notes": [],
+      "createdAt": "2026-12-23T16:53:42.551Z",
+      "updatedAt": "2026-12-23T16:53:42.551Z",
+      "claimedAt": null,
+      "completedAt": null
+    }
+  ],
+  "notes": {
+    "kiến trúc": {
+      "key": "kiến trúc",
+      "content": "Desktop + Node",
+      "author": "chatgpt",
+      "updatedAt": "2026-12-23T16:53:42.617Z"
+    }
+  },
+  "checkpoints": [
+    {
+      "id": "cp-1798044822633-6a259c",
+      "ai": "claude",
+      "projectDir": "C:\\Work\\A",
+      "summary": "Checkpoint của A",
+      "decisions": [
+        "Giữ JSON"
+      ],
+      "modifiedFiles": [
+        "src/a.js"
+      ],
+      "openIssues": [
+        "Chưa có khóa"
+      ],
+      "nextFocus": "Thêm khóa",
+      "createdAt": "2026-12-23T16:53:42.633Z"
+    },
+    {
+      "id": "cp-1798044822650-2d786b",
+      "ai": "gemini",
+      "projectDir": "",
+      "summary": "Checkpoint không ghi dự án",
+      "decisions": [],
+      "modifiedFiles": [],
+      "openIssues": [],
+      "nextFocus": "",
+      "createdAt": "2026-12-23T16:53:42.650Z"
+    },
+    {
+      "id": "cp-1798044822666-d7b617",
+      "ai": "chatgpt",
+      "projectDir": "c:/work/b/",
+      "summary": "Checkpoint của B",
+      "decisions": [],
+      "modifiedFiles": [],
+      "openIssues": [],
+      "nextFocus": "",
+      "createdAt": "2026-12-23T16:53:42.666Z"
+    }
+  ],
+  "nextTaskId": 3
+}

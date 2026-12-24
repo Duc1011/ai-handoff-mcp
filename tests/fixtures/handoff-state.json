@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 2,
+  "brief": { "title": "Bản tóm tắt cũ", "goal": "", "rules": "", "updatedBy": "chatgpt", "updatedAt": "2026-12-01T08:00:00.000Z" },
+  "briefs": {
+    "c:\\work\\app một": {
+      "title": "App một",
+      "goal": "Hoàn thiện đăng nhập\nvà lưu file",
+      "rules": "- Không đổi API\n- Viết test trước",
+      "updatedBy": "claude",
+      "updatedAt": "2026-12-20T03:00:00.000Z",
+      "projectDir": "C:\\Work\\App một"
+    }
+  },
+  "tasks": [
+    { "id": 1, "title": "Task cũ chưa rõ dự án", "fromAi": "chatgpt", "toAi": "claude", "status": "pending", "createdAt": "2026-12-01T08:00:00.000Z", "updatedAt": "2026-12-01T08:00:00.000Z" },
+    { "id": 2, "title": "Sửa form\r\nđăng nhập", "fromAi": "user", "toAi": "claude", "status": "in_progress", "priority": "high", "summaryDone": "Đã có khung", "filesChanged": ["src/a.js", "src/b.js"], "nextSteps": "Viết phần kiểm tra", "openQuestions": "Có cần OTP?", "notes": [{ "author": "claude", "note": "Bắt đầu\nlàm", "ts": "2026-12-20T04:00:00.000Z" }, { "note": "không rõ ai viết" }], "createdAt": "2026-12-20T03:30:00.000Z", "updatedAt": "2026-12-20T04:00:00.000Z", "claimedAt": "2026-12-20T04:00:00.000Z", "projectDir": "C:\\Work\\App một", "runId": "run-1" },
+    { "id": 3, "title": "Việc gấp", "fromAi": "claude", "toAi": "gemini", "status": "pending", "priority": "urgent", "createdAt": "2026-12-20T05:00:00.000Z", "updatedAt": "2026-12-20T05:00:00.000Z", "projectDir": "c:/work/app một/" },
+    { "id": 4, "title": "Việc thường", "fromAi": "", "toAi": "gemini", "status": "pending", "priority": "normal", "createdAt": "2026-12-20T05:01:00.000Z", "updatedAt": "2026-12-20T05:01:00.000Z", "projectDir": "C:\\Work\\App một" },
+    { "id": 5, "title": "Đã xong", "fromAi": "claude", "toAi": "chatgpt", "status": "done", "priority": "low", "resultSummary": "Chạy đủ test", "completedBy": "chatgpt", "createdAt": "2026-12-19T01:00:00.000Z", "updatedAt": "2026-12-19T02:00:00.000Z", "completedAt": "2026-12-19T02:00:00.000Z", "projectDir": "C:\\Work\\App một" },
+    { "id": 6, "title": "CLI lỗi", "fromAi": "user", "toAi": "claude", "status": "failed", "priority": "normal", "notes": [{ "author": "claude", "note": "Thoát với mã 1", "ts": "2026-12-21T02:00:00.000Z" }], "createdAt": "2026-12-21T01:00:00.000Z", "updatedAt": "2026-12-21T02:00:00.000Z", "completedAt": "2026-12-21T02:00:00.000Z", "projectDir": "D:\\Khác" },
+    { "id": 7, "title": "Đã dừng", "fromAi": "user", "toAi": "codex", "status": "cancelled", "priority": "normal", "createdAt": "2026-12-21T01:00:00.000Z", "updatedAt": "2026-12-21T01:30:00.000Z", "projectDir": "D:\\Khác" },
+    { "id": 8, "title": "Dùng chung", "fromAi": "user", "toAi": "claude", "status": "pending", "priority": "normal", "createdAt": "2026-12-22T01:00:00.000Z", "updatedAt": "2026-12-22T01:00:00.000Z", "projectDir": "", "shared": true }
+  ],
+  "notes": {
+    "c:\\work\\app một|api": { "key": "api", "content": "GET /a\nPOST /b", "author": "claude", "updatedAt": "2026-12-20T06:00:00.000Z", "projectDir": "C:\\Work\\App một" },
+    "c:\\work\\app một|trống": { "key": "trống", "content": "  ", "author": "", "updatedAt": "2026-12-20T07:00:00.000Z", "projectDir": "C:\\Work\\App một" },
+    "*|quy ước": { "key": "quy ước", "content": "Viết tiếng Việt", "author": "user", "updatedAt": "2026-12-18T00:00:00.000Z", "projectDir": "", "shared": true },
+    "ghi chú cũ": { "content": "từ v1.0.0", "author": "gemini", "updatedAt": "2026-12-02T00:00:00.000Z" }
+  },
+  "checkpoints": [
+    { "id": "cp-1", "ai": "chatgpt", "projectDir": "C:\\Work\\App một", "summary": "Bản đầu", "createdAt": "2026-12-19T00:00:00.000Z" },
+    { "id": "cp-2", "ai": "claude", "projectDir": "C:\\Work\\App một", "summary": "Đã sửa\nđăng nhập", "decisions": ["Dùng session", "Bỏ cookie"], "modifiedFiles": ["src/a.js"], "openIssues": ["Chưa có OTP"], "nextFocus": "Làm OTP", "createdAt": "2026-12-20T08:00:00.000Z" },
+    { "id": "cp-3", "ai": "", "projectDir": "", "summary": "Không rõ dự án", "createdAt": "2026-12-03T00:00:00.000Z" }
+  ],
+  "nextTaskId": 9,
+  "futureField": { "kept": true }
+}
