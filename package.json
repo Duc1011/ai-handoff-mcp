@@ -1,6 +1,6 @@
 {
   "name": "ai-handoff-mcp",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Local MCP server and Windows desktop app for handing work between AIs: checkpoints, tasks per project, folder-limited file tools, CLI runner and audit log.",
   "license": "MIT",
   "type": "module",

@@ -5,7 +5,7 @@ Server và lịch sử bàn giao nằm trên máy bạn (`127.0.0.1`). App và C
 Ứng dụng xoay quanh **4 trụ cột**:
 
 1. **Local MCP** — Địa chỉ cố định `http://127.0.0.1:8123/mcp`, xác thực bằng Bearer Key (dán 1 lần dùng mãi).
-2. **CLI** — Chạy `claude`, `codex`, `gemini` CLI ngay trong ứng dụng, xem output trực tiếp & nút **Dừng**.
+2. **CLI** — Chạy `claude`, `codex`, `agy` (Antigravity CLI) ngay trong ứng dụng, xem output trực tiếp & nút **Dừng**.
 3. **Checkpoint** — AI lưu trạng thái ca làm việc (`save_checkpoint`) để AI tiếp theo nắm bối cảnh bằng 1 lệnh (`get_handoff_context`).
 4. **Audit Log** — Theo dõi mọi tool MCP mà AI đã gọi (thời gian, trạng thái, `durationMs`, đường dẫn).
 
@@ -28,9 +28,24 @@ Khi mở **`AI-Handoff-MCP.exe`** lần đầu, app hiển thị màn hình chà
 
 ---
 
-## 2. Kết nối Local MCP (dán 1 lần, không bao giờ đổi URL)
+## 2. Kết nối Local MCP (mỗi ứng dụng làm 1 lần)
 
-Mở **`⚙ Cài đặt` → tab `Local MCP`** để xem và sao chép:
+Mở **`⚙ Cài đặt` → tab `Local MCP` → Kết nối ứng dụng AI**, bấm **`Tự kết nối`** ở ứng dụng bạn dùng, rồi khởi động lại ứng dụng đó. Không cần quyền admin.
+
+App chỉ thêm mục `ai-handoff`, giữ nguyên phần còn lại và để bản cũ ngay cạnh file cấu hình (`….backup.<thời gian>`).
+
+| Trạng thái | Ý nghĩa |
+| --- | --- |
+| Đã kết nối | Cấu hình đúng với khóa, cổng và thư mục app hiện tại |
+| Kết nối lại | Bạn đã đổi Bearer Key, đổi cổng hoặc dời thư mục app. Bấm để cập nhật |
+| Cần dán tay | File cấu hình đang lỗi hoặc có cấu trúc lạ, nên app không tự sửa |
+| Không thấy trên máy | Hãy cài và mở ứng dụng đó một lần, rồi mở lại `⚙ Cài đặt` |
+
+Riêng Claude Desktop cần thoát hẳn, kể cả ở khay hệ thống, trước khi bấm.
+
+### Dán tay
+
+Tab `Local MCP` cũng có sẵn để sao chép:
 
 - **URL cố định:** `http://127.0.0.1:8123/mcp`
 - **Bearer Key:** xem/ẩn, sao chép, hoặc nhấn **Đổi Bearer Key** nếu nghi ngờ lộ khóa.
@@ -67,24 +82,9 @@ url = "http://127.0.0.1:8123/mcp"
 http_headers = { Authorization = "Bearer <MCP_API_KEY>" }
 ```
 
-### Gemini CLI (`.gemini\settings.json` trong thư mục người dùng)
+### Antigravity (`.gemini\config\mcp_config.json` trong thư mục người dùng)
 
-```json
-{
-  "mcpServers": {
-    "ai-handoff": {
-      "httpUrl": "http://127.0.0.1:8123/mcp",
-      "headers": {
-        "Authorization": "Bearer <MCP_API_KEY>"
-      }
-    }
-  }
-}
-```
-
-### Antigravity (`mcp_config.json`)
-
-Ở khung agent, mở **… → MCP Servers → Manage MCP Servers → View raw config**.
+Antigravity, Antigravity IDE và Antigravity CLI dùng chung file này. Dán xong thì khởi động lại Antigravity.
 
 ```json
 {
@@ -99,7 +99,24 @@ http_headers = { Authorization = "Bearer <MCP_API_KEY>" }
 }
 ```
 
-### Cursor (`.cursor\mcp.json`)
+### Gemini CLI (`.gemini\settings.json` trong thư mục người dùng)
+
+Google đã ngừng Gemini CLI cho tài khoản cá nhân từ 18/6/2026. Nếu bạn dùng tài khoản cá nhân, hãy dùng Antigravity.
+
+```json
+{
+  "mcpServers": {
+    "ai-handoff": {
+      "httpUrl": "http://127.0.0.1:8123/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_API_KEY>"
+      }
+    }
+  }
+}
+```
+
+### Cursor (`.cursor\mcp.json` trong thư mục người dùng)
 
 ```json
 {
@@ -114,7 +131,9 @@ http_headers = { Authorization = "Bearer <MCP_API_KEY>" }
 }
 ```
 
-### VS Code (`.vscode\mcp.json`)
+### VS Code (`Ctrl+Shift+P` → `MCP: Open User Configuration`)
+
+Đừng dán vào file `.vscode\mcp.json` của dự án: khóa của bạn sẽ nằm trong Git.
 
 ```json
 {
@@ -146,7 +165,7 @@ http_headers = { Authorization = "Bearer <MCP_API_KEY>" }
   AI sẽ gọi tool MCP `save_checkpoint` để lưu tóm tắt, các quyết định, vấn đề đang mở và bước tiếp theo (hiển thị ngay trong app và trong file `data/HANDOFF.md`).
 
 ### Phần 2 — Chọn AI tiếp theo & Giao yêu cầu cụ thể
-1. Chọn tự do 1 trong 3 thẻ AI: **`Claude`**, **`ChatGPT / Codex`**, hoặc **`Gemini`** (hiển thị trạng thái `App` và `CLI`).
+1. Chọn tự do 1 trong 3 thẻ AI: **`Claude`**, **`ChatGPT / Codex`**, hoặc **`Gemini / Antigravity`** (hiển thị trạng thái `App` và `CLI`). Thẻ cuối mở **Antigravity**; nếu máy chưa cài thì mở Antigravity IDE, rồi tới app Gemini. CLI của thẻ này là `agy`, hoặc `gemini` nếu máy chưa có `agy`.
 2. Nhập yêu cầu cụ thể vào ô **“Bạn muốn AI này làm gì?”** hoặc bấm gợi ý nhanh:
    - **`🔍 Review dự án`**
    - **`▶ Làm tiếp phần còn lại`**
@@ -154,7 +173,7 @@ http_headers = { Authorization = "Bearer <MCP_API_KEY>" }
 3. Tùy chọn: **`🖼 Đính kèm ảnh`**. Ảnh cần nằm trong dự án hoặc thư mục đã cấp thêm quyền. App báo ngay ảnh nào AI không đọc được và không tự mở quyền cho thư mục chứa ảnh.
 4. Chọn kênh:
    - **`App → CLI`**: ưu tiên mở app Desktop + chép sẵn lời nhắn gọi Checkpoint (`Ctrl+V + Enter`); nếu chưa cài hoặc lỗi sẽ tự nhảy sang CLI.
-   - **`Chạy thẳng CLI`**: chạy ngầm trực tiếp CLI trong app kèm live output & nút **Dừng**.
+   - **`Chạy thẳng CLI`**: chạy ngầm trực tiếp CLI trong app kèm live output & nút **Dừng**, tối đa 30 phút.
 5. Bấm **`Chuyển sang <AI đã chọn> →`**.
 
 Mỗi lần chuyển tạo **một task**. Trạng thái hiện ở **Bàn giao gần đây**:
@@ -187,7 +206,7 @@ Bấm **`📜 Audit Log`** ngay trên thanh trên cùng để mở ngăn kéo ri
 - **Tab `Bảo mật & Thư mục`:**
   - Thư mục cấp thêm quyền, quyền Shell và mức chi tiết của Audit Log có hiệu lực ngay.
   - Đường dẫn bị khóa, `PORT`, `MCP_COMMAND_TIMEOUT` và `MCP_MAX_OUTPUT` có hiệu lực sau khi bấm **Lưu cấu hình**. Riêng cổng mới cần khởi động lại Local MCP.
-- **Tab `Pipeline CLI`:** chạy tự động nhiều bước (`claude`, `codex`, `gemini`) với các mẫu có sẵn, giới hạn bước, timeout, chế độ tự duyệt lệnh và nút **Dừng**.
+- **Tab `Pipeline CLI`:** chạy tự động nhiều bước (`claude`, `codex`, `agy`) với các mẫu có sẵn, giới hạn bước, timeout và nút **Dừng**. Bật **Tự duyệt lệnh CLI** thì CLI chạy lệnh và sửa file mà không hỏi, nên chỉ bật khi bạn tin nội dung đang xử lý.
 
 > **Trước khi bật Shell (`MCP_ENABLE_SHELL`):** lệnh do AI chạy có toàn bộ quyền của tài khoản Windows của bạn. Giới hạn thư mục dự án và danh sách đường dẫn bị khóa chỉ áp dụng cho các tool đọc / ghi file, không áp dụng cho lệnh Shell. Chỉ bật khi bạn tin tưởng nội dung AI đang xử lý, và tắt lại khi không cần. Nếu một lệnh cần thêm biến môi trường, ghi tên biến vào `MCP_SHELL_ENV_ALLOW` trong `.env`.
 
@@ -209,14 +228,22 @@ node C:\ai-handoff-mcp\src\launcher.mjs --setup-only --yes --project "D:\du-an-c
 node C:\ai-handoff-mcp\src\launcher.mjs --help
 ```
 
-### Đăng nhập lần đầu cho Gemini CLI
-Nếu chưa đăng nhập Google cho Gemini CLI, chạy 1 lần duy nhất:
+### Cài và đăng nhập Antigravity CLI (`agy`)
+Chỉ cần nếu bạn muốn dùng kênh CLI của thẻ **Gemini / Antigravity**. Mở PowerShell và chạy lệnh cài của Google:
 
 ```powershell
-gemini
+irm https://antigravity.google/cli/install.ps1 | iex
 ```
 
-Sau khi đăng nhập xong trong trình duyệt, quay lại app và bấm **`🔄 Quét lại App & CLI`** trong `⚙ Cài đặt`.
+Mở một cửa sổ PowerShell mới, đăng nhập Google 1 lần duy nhất:
+
+```powershell
+agy login
+```
+
+Quay lại app và bấm **`🔄 Quét lại App & CLI`** trong `⚙ Cài đặt`.
+
+Khi chạy từ app này, `agy` theo quyền bạn đặt trong chính `agy`. Với tài khoản cá nhân trên Windows 11 24H2 trở lên, mặc định của Google là chế độ Auto: tự sửa file trong dự án và chạy lệnh an toàn, chặn thao tác rủi ro. Nếu `agy` dừng vì cần bạn duyệt, app ghi rõ thao tác nào và lệnh để mở lại đúng phiên đó.
 
 ---
 

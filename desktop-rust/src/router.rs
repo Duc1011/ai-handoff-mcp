@@ -1,10 +1,11 @@
-use crate::pipeline::CliToolInfo;
-use crate::process::hide_window;
+use crate::pipeline::{CliToolInfo, GEMINI_CLI_NOTE};
+use crate::process::{hide_window, output_within};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 const VALID_CHANNELS: [&str; 2] = ["app", "cli"];
 
@@ -52,12 +53,8 @@ fn query_start_apps() -> Vec<StartAppEntry> {
         "Hidden",
         "-Command",
         ps_script,
-    ])
-    .stdin(Stdio::null())
-    .stderr(Stdio::null());
-    hide_window(&mut cmd);
-
-    let Ok(output) = cmd.output() else {
+    ]);
+    let Some(output) = output_within(&mut cmd, Duration::from_secs(30)) else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -234,101 +231,52 @@ fn detect_chatgpt_app(start_apps: &[StartAppEntry]) -> ChannelDetail {
     }
 }
 
-fn detect_gemini_app(start_apps: &[StartAppEntry]) -> ChannelDetail {
-    let lad = local_app_data();
+/// Antigravity comes before the Gemini app: it works on the project's files, the Gemini app only chats.
+/// `programs` is where Windows installs apps for one user, %LOCALAPPDATA%\Programs.
+fn detect_gemini_app(programs: Option<&Path>, start_apps: &[StartAppEntry]) -> ChannelDetail {
+    let found = |label: &str, target: String, detail: String| ChannelDetail {
+        available: true,
+        label: label.to_string(),
+        target: Some(target),
+        detail: Some(detail),
+    };
+    let exe = |label: &str, relative: &str| {
+        let path = relative.split('/').fold(programs?.to_path_buf(), |dir, part| dir.join(part));
+        path.is_file().then(|| {
+            let path = path.to_string_lossy().to_string();
+            found(label, path.clone(), path)
+        })
+    };
+    let start = |label: Option<&str>, wanted: &dyn Fn(&str, &str) -> bool| {
+        let app = find_start_app(start_apps, wanted)?;
+        Some(found(label.unwrap_or(&app.name), apps_folder_target(&app.app_id), app.app_id.clone()))
+    };
 
-    // 1. Direct Gemini Desktop exe
-    if let Some(ref base) = lad {
-        let gemini_exe = base.join("Programs").join("Google").join("Gemini").join("Gemini.exe");
-        if gemini_exe.is_file() {
-            let p = gemini_exe.to_string_lossy().to_string();
-            return ChannelDetail {
-                available: true,
-                label: "Gemini Desktop".to_string(),
-                target: Some(p.clone()),
-                detail: Some(p),
-            };
-        }
-    }
-
-    // 2. StartApps matching "gemini"
-    if let Some(entry) = find_start_app(start_apps, |name, app_id| {
-        name.contains("gemini") || app_id.contains("gemini")
-    }) {
-        return ChannelDetail {
-            available: true,
-            label: if entry.name.is_empty() {
-                "Gemini App".to_string()
-            } else {
-                format!("{} App", entry.name)
-            },
-            target: Some(apps_folder_target(&entry.app_id)),
-            detail: Some(entry.app_id.clone()),
-        };
-    }
-
-    // 3. Fallback to Antigravity exe
-    if let Some(ref base) = lad {
-        let ag_exe = base.join("Programs").join("Antigravity").join("Antigravity.exe");
-        if ag_exe.is_file() {
-            let p = ag_exe.to_string_lossy().to_string();
-            return ChannelDetail {
-                available: true,
-                label: "Antigravity (Gemini)".to_string(),
-                target: Some(p.clone()),
-                detail: Some(p),
-            };
-        }
-    }
-
-    // 4. Fallback to Antigravity StartApp
-    if let Some(entry) = find_start_app(start_apps, |name, app_id| {
-        name.contains("antigravity") || app_id.contains("antigravity")
-    }) {
-        return ChannelDetail {
-            available: true,
-            label: "Antigravity (Gemini)".to_string(),
-            target: Some(apps_folder_target(&entry.app_id)),
-            detail: Some(entry.app_id.clone()),
-        };
-    }
-
-    // 5. Fallback to Cursor exe
-    if let Some(ref base) = lad {
-        let cursor_exe = base.join("Programs").join("Cursor").join("Cursor.exe");
-        if cursor_exe.is_file() {
-            let p = cursor_exe.to_string_lossy().to_string();
-            return ChannelDetail {
-                available: true,
-                label: "Cursor (Gemini)".to_string(),
-                target: Some(p.clone()),
-                detail: Some(p),
-            };
-        }
-    }
-
-    ChannelDetail {
-        available: false,
-        label: "Chưa cài Gemini App".to_string(),
-        target: None,
-        detail: None,
-    }
+    exe("Antigravity", "Antigravity/Antigravity.exe")
+        .or_else(|| start(Some("Antigravity"), &|name, _| name == "antigravity"))
+        .or_else(|| exe("Antigravity IDE", "Antigravity IDE/Antigravity IDE.exe"))
+        .or_else(|| start(Some("Antigravity IDE"), &|name, id| name.contains("antigravity") || id.contains("antigravity")))
+        .or_else(|| exe("Gemini Desktop", "Google/Gemini/Gemini.exe"))
+        .or_else(|| start(None, &|name, id| name.contains("gemini") || id.contains("gemini")))
+        .or_else(|| exe("Cursor (Gemini)", "Cursor/Cursor.exe"))
+        .unwrap_or_else(|| ChannelDetail {
+            available: false,
+            label: "Chưa cài Antigravity hoặc Gemini App".to_string(),
+            target: None,
+            detail: None,
+        })
 }
 
 fn cli_detail_from_tools(tools: &[CliToolInfo], cli_id: &str, missing_label: &str) -> ChannelDetail {
     match tools.iter().find(|t| t.id == cli_id && t.found) {
         Some(tool) => {
-            let detail = match (&tool.version, &tool.path) {
-                (Some(ver), Some(path)) => Some(format!("{} · {}", ver, path)),
-                (Some(ver), None) => Some(ver.clone()),
-                (None, Some(path)) => Some(path.clone()),
-                (None, None) => None,
-            };
+            let note = (tool.program == "gemini").then(|| GEMINI_CLI_NOTE.to_string());
+            let detail: Vec<String> = [tool.version.clone(), tool.path.clone(), note].into_iter().flatten().collect();
             ChannelDetail {
                 available: true,
                 label: tool.name.clone(),
                 target: tool.path.clone(),
-                detail,
+                detail: (!detail.is_empty()).then(|| detail.join(" · ")),
             }
         }
         None => ChannelDetail {
@@ -343,6 +291,7 @@ fn cli_detail_from_tools(tools: &[CliToolInfo], cli_id: &str, missing_label: &st
 /// Ways to reach each AI, from the last scan. Cheap: starts no program.
 pub fn channels(cli_tools: &[CliToolInfo]) -> Vec<AiChannelStatus> {
     let start_apps = START_APPS.lock().unwrap().clone().unwrap_or_default();
+    let programs = local_app_data().map(|dir| dir.join("Programs"));
     let channel = |id: &str, name: &str, app: ChannelDetail, cli: &str, missing: &str| AiChannelStatus {
         id: id.to_string(),
         name: name.to_string(),
@@ -352,7 +301,7 @@ pub fn channels(cli_tools: &[CliToolInfo]) -> Vec<AiChannelStatus> {
     vec![
         channel("claude", "Claude", detect_claude_app(&start_apps), "claude", "Chưa cài Claude CLI"),
         channel("chatgpt", "ChatGPT", detect_chatgpt_app(&start_apps), "codex", "Chưa cài Codex CLI"),
-        channel("gemini", "Gemini", detect_gemini_app(&start_apps), "gemini", "Chưa cài Gemini CLI"),
+        channel("gemini", "Gemini", detect_gemini_app(programs.as_deref(), &start_apps), "gemini", "Chưa cài Antigravity CLI"),
     ]
 }
 
@@ -461,6 +410,8 @@ pub fn launch_app_target(target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::testing::TempDir;
+    use std::fs;
 
     #[test]
     fn parse_fallback_order_strictly_app_and_cli() {
@@ -491,6 +442,38 @@ mod tests {
             vec!["app", "cli"]
         );
         assert_eq!(parse_request_order(None, &default_order), vec!["app", "cli"]);
+    }
+
+    #[test]
+    fn the_gemini_card_opens_antigravity_first() {
+        let programs = TempDir::new("programs");
+        let install = |relative: &str| {
+            let path = programs.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        };
+        let entry = |name: &str, id: &str| StartAppEntry { name: name.to_string(), app_id: id.to_string() };
+        let opens = |apps: &[StartAppEntry]| {
+            let app = detect_gemini_app(Some(programs.path()), apps);
+            (app.label, app.target.unwrap_or_default())
+        };
+        let gemini = entry("Gemini", "Google.Gemini");
+        let ide = entry("Antigravity IDE", "Google.AntigravityIDE");
+        let antigravity = entry("Antigravity", "Google.Antigravity");
+
+        assert!(!detect_gemini_app(None, &[]).available);
+        assert_eq!(opens(&[gemini.clone()]).0, "Gemini");
+        assert_eq!(opens(&[gemini.clone(), ide.clone()]).0, "Antigravity IDE");
+        let from_start_menu = opens(&[gemini.clone(), ide.clone(), antigravity]);
+        assert_eq!(from_start_menu, ("Antigravity".to_string(), r"shell:AppsFolder\Google.Antigravity".to_string()));
+
+        install("Google/Gemini/Gemini.exe");
+        install("Antigravity IDE/Antigravity IDE.exe");
+        assert_eq!(opens(&[gemini.clone()]).0, "Antigravity IDE");
+        install("Antigravity/Antigravity.exe");
+        let (label, target) = opens(&[gemini, ide]);
+        assert_eq!(label, "Antigravity");
+        assert!(target.ends_with("Antigravity.exe") && Path::new(&target).is_file());
     }
 
     #[test]

@@ -2,6 +2,23 @@
 
 All notable changes to **AI Handoff MCP** are documented in this file.
 
+## [1.0.3] - 2026-12-24
+
+### Changed
+- The Gemini card opens **Antigravity**, or Antigravity IDE when only that is installed. The Gemini app, which came first before, is now used only without them. The card is called "Gemini / Antigravity".
+- Its CLI channel, and the matching pipeline step, run **Antigravity CLI** (`agy`, 1.1.15 or later), which replaced Gemini CLI for personal accounts on 2026-06-18. `gemini` still runs where `agy` is not installed. `agy` follows the permissions set in `agy` itself and may edit the project, while `gemini` could only read it.
+- A handoff to a CLI may take 30 minutes instead of 5.
+- The connection sample for Antigravity names the file that the app, the IDE and the CLI share: `.gemini\config\mcp_config.json`. The ones for Cursor and VS Code name the user's own file instead of one in the project, where the key could end up in Git.
+
+### Added
+- **Tự kết nối**: one click adds the server to the settings of Claude Desktop, ChatGPT / Codex, Antigravity, Gemini CLI, Cursor or VS Code, without admin rights. Only the `ai-handoff` entry changes, comments and other servers stay, and the old file is kept beside the new one. The app also shows which of them are connected, and which need it again after a new key or port.
+- Every MCP tool says whether it only reads, adds or can replace and delete. AI apps use this to decide when to ask.
+
+### Fixed
+- A run of `agy` that stopped for lack of a permission is reported as failed, with the refused action and the command that reopens the session. `agy` itself calls it a success without an answer.
+- A CLI that does not answer while the app looks for it no longer keeps all three cards waiting.
+- The parameters of `save_checkpoint` and four other tools no longer use `$ref` and `exclusiveMinimum`, which not every AI app understands.
+
 ## [1.0.2] - 2026-12-24
 
 ### Fixed

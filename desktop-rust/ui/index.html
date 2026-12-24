@@ -1296,6 +1296,8 @@
     list-style: none;
   }
   details.guide-card > summary::-webkit-details-marker { display: none; }
+  .guide-side { display: flex; align-items: center; gap: 8px; }
+  .guide-side .muted-text { font-weight: 400; }
   details.guide-card[open] > summary { border-bottom: 1px solid var(--border); background: var(--surface-2); }
   .guide-body { padding: 10px 12px; font-size: 12px; color: var(--text-soft); }
   .guide-body ol { margin: 4px 0 8px 18px; padding: 0; }
@@ -1500,7 +1502,7 @@
   .spacer-top-sm { margin-top: 6px; }
   .muted-text { color: var(--muted); font-size: 12px; }
   .err-inline { color: #fca5a5; font-size: 11.5px; }
-  .select-pl-ai { width: 112px; flex-shrink: 0; }
+  .select-pl-ai { width: 132px; flex-shrink: 0; }
   .span-full { grid-column: 1 / -1; }
   .no-margin { margin: 0; }
 
@@ -1929,9 +1931,10 @@
 
         <div class="sub-card">
           <div class="sub-card-head">
-            <h3 class="sub-card-title">Cấu hình cho từng ứng dụng, dán 1 lần</h3>
-            <span class="muted-text">URL cố định, không bao giờ đổi</span>
+            <h3 class="sub-card-title">Kết nối ứng dụng AI</h3>
+            <span class="muted-text">Mỗi ứng dụng làm 1 lần</span>
           </div>
+          <p class="muted-text">Bấm <strong>Tự kết nối</strong>: app sao lưu file cấu hình cũ rồi chỉ thêm mục <code>ai-handoff</code>, không cần quyền admin. Muốn dán tay thì mở từng mục.</p>
           <div id="guidesContainer"></div>
         </div>
       </div>
@@ -2074,7 +2077,7 @@
             </div>
             <div class="field">
               <label class="field-label" for="plAutoApprove">Chế độ quyền</label>
-              <label class="inline-check spacer-top-sm">
+              <label class="inline-check spacer-top-sm" title="Bật: CLI chạy lệnh và sửa file mà không hỏi. Tắt: thao tác nào cần hỏi bạn sẽ bị chặn.">
                 <input type="checkbox" id="plAutoApprove" />
                 <span>Tự duyệt lệnh CLI</span>
               </label>
@@ -2137,7 +2140,7 @@
   var AI_META = {
     claude: { id: 'claude', name: 'Claude', cardTitle: 'Claude', btnLabel: 'Chuyển sang Claude →' },
     chatgpt: { id: 'chatgpt', name: 'ChatGPT', cardTitle: 'ChatGPT / Codex', btnLabel: 'Chuyển sang ChatGPT / Codex →' },
-    gemini: { id: 'gemini', name: 'Gemini', cardTitle: 'Gemini', btnLabel: 'Chuyển sang Gemini →' }
+    gemini: { id: 'gemini', name: 'Gemini', cardTitle: 'Gemini / Antigravity', btnLabel: 'Chuyển sang Gemini / Antigravity →' }
   };
   var CHANNEL_LABEL = { app: 'App', cli: 'CLI' };
   var MODE_PRESETS = {
@@ -2200,6 +2203,8 @@
   var settingsDirty = false;
   var lastConfigSig = '';
   var lastGuidesSig = '';
+  var connections = [];
+  var connecting = false;
   var lastAuditSig = '';
   var lastServerLogSig = '';
   var lastPlProgressSig = '';
@@ -3038,7 +3043,7 @@
     var keepRest = 'Nếu file đã có nội dung, giữ lại phần đó và chỉ thêm mục này.';
     return [
       {
-        title: 'Claude Desktop', badge: 'stdio',
+        id: 'claude', title: 'Claude Desktop', badge: 'stdio',
         steps: [
           'Trong Claude Desktop, mở Settings → Developer → Edit Config.',
           'Dán cấu hình vào claude_desktop_config.json. ' + keepRest + ' File này chỉ nhận server chạy bằng lệnh, không nhận URL.',
@@ -3047,7 +3052,7 @@
         text: json({ command: 'node', args: [state.serverFile, '--stdio', '--env-file', state.envFile] })
       },
       {
-        title: 'ChatGPT / Codex', badge: 'TOML',
+        id: 'codex', title: 'ChatGPT / Codex', badge: 'TOML',
         steps: [
           'Thêm vào file .codex\\config.toml trong thư mục người dùng. ChatGPT desktop, Codex CLI và tiện ích IDE dùng chung file này.',
           'Khởi động lại ứng dụng.'
@@ -3055,26 +3060,30 @@
         text: '[mcp_servers.ai-handoff]\nurl = "' + localUrl + '"\nhttp_headers = { Authorization = "' + headers.Authorization + '" }'
       },
       {
-        title: 'Gemini CLI', badge: 'JSON',
-        steps: ['Dán vào file .gemini\\settings.json trong thư mục người dùng. ' + keepRest, 'Khởi động lại Gemini CLI.'],
-        text: json({ httpUrl: localUrl, headers: headers })
-      },
-      {
-        title: 'Antigravity', badge: 'JSON',
+        id: 'antigravity', title: 'Antigravity', badge: 'JSON',
         steps: [
-          'Ở khung agent, mở … → MCP Servers → Manage MCP Servers → View raw config.',
-          'Dán vào mcp_config.json rồi làm mới danh sách. ' + keepRest
+          'Dán vào file .gemini\\config\\mcp_config.json trong thư mục người dùng. Antigravity, Antigravity IDE và Antigravity CLI dùng chung file này. ' + keepRest,
+          'Khởi động lại Antigravity.'
         ],
         text: json({ serverUrl: localUrl, headers: headers })
       },
       {
-        title: 'Cursor', badge: 'JSON',
-        steps: ['Dán vào .cursor\\mcp.json trong dự án hoặc trong thư mục người dùng. ' + keepRest],
+        id: 'gemini-cli', title: 'Gemini CLI', badge: 'JSON',
+        steps: [
+          'Google đã ngừng Gemini CLI cho tài khoản cá nhân từ 18/6/2026. Nếu bạn dùng tài khoản cá nhân, hãy dùng Antigravity.',
+          'Dán vào file .gemini\\settings.json trong thư mục người dùng. ' + keepRest,
+          'Khởi động lại Gemini CLI.'
+        ],
+        text: json({ httpUrl: localUrl, headers: headers })
+      },
+      {
+        id: 'cursor', title: 'Cursor', badge: 'JSON',
+        steps: ['Dán vào file .cursor\\mcp.json trong thư mục người dùng. ' + keepRest],
         text: json({ url: localUrl, headers: headers })
       },
       {
-        title: 'VS Code', badge: 'JSON',
-        steps: ['Dán vào .vscode\\mcp.json trong dự án. ' + keepRest],
+        id: 'vscode', title: 'VS Code', badge: 'JSON',
+        steps: ['Trong VS Code, bấm Ctrl+Shift+P, chạy “MCP: Open User Configuration” rồi dán vào file vừa mở. ' + keepRest],
         text: json({ type: 'http', url: localUrl, headers: headers }, 'servers')
       }
     ];
@@ -3087,7 +3096,8 @@
     var copied = connectionGuides(localUrl, apiKey);
 
     container.innerHTML = shown.map(function (g, i) {
-      return '<details class="guide-card"><summary><span>' + escapeHtml(g.title) + '</span><span class="badge">' + escapeHtml(g.badge) + '</span></summary>' +
+      return '<details class="guide-card"><summary><span>' + escapeHtml(g.title) + '</span>' +
+        '<span class="guide-side"><span data-connection="' + g.id + '" data-name="' + escapeHtml(g.title) + '"></span><span class="badge">' + escapeHtml(g.badge) + '</span></span></summary>' +
         '<div class="guide-body"><ol>' + g.steps.map(function (step) { return '<li>' + escapeHtml(step) + '</li>'; }).join('') + '</ol>' +
         '<div class="code-snippet">' + escapeHtml(g.text) + '</div>' +
         '<div class="btn-row spacer-top-sm"><button type="button" class="btn btn-xs" data-copy-guide="' + i + '">Sao chép cấu hình</button></div>' +
@@ -3100,6 +3110,59 @@
         copyText(g.text, 'cấu hình ' + g.title);
       });
     });
+    renderConnections();
+    loadConnections();
+  }
+
+  /** Whether each AI app has our entry in its own settings file. */
+  function renderConnections() {
+    [].forEach.call(document.querySelectorAll('[data-connection]'), function (slot) {
+      var id = slot.getAttribute('data-connection');
+      var found = connections.filter(function (c) { return c.id === id; })[0];
+      var button = function (label, kind) {
+        return '<button type="button" class="btn btn-xs ' + kind + '" data-connect="' + id + '"' + (connecting ? ' disabled' : '') + '>' + label + '</button>';
+      };
+      slot.title = !found ? '' : {
+        connected: found.file,
+        missing: 'Ghi vào ' + found.file,
+        outdated: 'Khóa, cổng hoặc thư mục app đã đổi. Ghi lại vào ' + found.file,
+        unreadable: found.file + ' đang lỗi hoặc có cấu trúc lạ nên app không tự sửa.',
+        absent: ''
+      }[found.state];
+      slot.innerHTML = !found ? '' : {
+        connected: '<span class="badge badge-ok">Đã kết nối</span>',
+        missing: button('Tự kết nối', 'btn-primary'),
+        outdated: button('Kết nối lại', 'btn-amber'),
+        unreadable: '<span class="badge badge-warn">Cần dán tay</span>',
+        absent: '<span class="muted-text">Không thấy trên máy</span>'
+      }[found.state];
+    });
+  }
+
+  async function loadConnections() {
+    try {
+      var res = await fetch('/api/connections', { headers: { 'X-App-Token': window.__APP_TOKEN__ || '' } });
+      if (!res.ok) return;
+      connections = (await res.json()).connections;
+      renderConnections();
+    } catch (e) { /* The next look at this tab tries again. */ }
+  }
+
+  async function connectApp(id, name) {
+    if (connecting) return;
+    connecting = true;
+    renderConnections();
+    try {
+      var res = await apiPost('/api/connections/connect', { id: id });
+      connections = res.connections;
+      showToast('Đã kết nối ' + name + '. Khởi động lại ứng dụng đó để dùng.', 'ok');
+    } catch (e) {
+      showToast(e.message || 'Chưa kết nối được', 'err');
+      loadConnections();
+    } finally {
+      connecting = false;
+      renderConnections();
+    }
   }
 
   function setSettingsDirty(dirty) {
@@ -3246,7 +3309,7 @@
       html += '<select class="select select-pl-ai" data-pl-ai="' + i + '">';
       html += '<option value="claude"' + (st.ai === 'claude' ? ' selected' : '') + '>claude</option>';
       html += '<option value="codex"' + (st.ai === 'codex' ? ' selected' : '') + '>codex</option>';
-      html += '<option value="gemini"' + (st.ai === 'gemini' ? ' selected' : '') + '>gemini</option>';
+      html += '<option value="gemini"' + (st.ai === 'gemini' ? ' selected' : '') + '>agy / gemini</option>';
       html += '</select>';
       html += '<input type="text" class="input flex-1" data-pl-inst="' + i + '" value="' + escapeHtml(st.instruction || '') + '" placeholder="Hướng dẫn cho bước này..." />';
       html += '<button type="button" class="btn btn-xs btn-ghost" data-pl-up="' + i + '"' + (i === 0 ? ' disabled' : '') + '>↑</button>';
@@ -3755,6 +3818,7 @@
   function openSettingsDrawer(tab) {
     settingsDrawerOpen = true;
     el('settingsBackdrop').classList.add('open');
+    loadConnections();
     if (tab) switchSettingsTab(tab);
   }
 
@@ -3778,7 +3842,7 @@
   function openRegenKeysModal() {
     openModal({
       title: 'Đổi Bearer Key mới?',
-      bodyHtml: '<p>Bearer Key cũ sẽ hết hiệu lực ngay và Local MCP Server sẽ khởi động lại. Bạn sẽ cần cập nhật Bearer Key mới trong cấu hình của các ứng dụng AI kết nối bằng URL. Claude Desktop kết nối bằng <code>stdio</code> nên không cần đổi.</p>',
+      bodyHtml: '<p>Bearer Key cũ sẽ hết hiệu lực ngay và Local MCP Server sẽ khởi động lại. Sau đó, bấm <strong>Kết nối lại</strong> ở từng ứng dụng AI bên dưới. Claude Desktop kết nối bằng <code>stdio</code> nên không cần đổi.</p>',
       confirmText: 'Đổi khóa ngay',
       confirmClass: 'btn-amber',
       onConfirm: function () {
@@ -4001,6 +4065,12 @@
     el('btnClearAudit').addEventListener('click', openClearDialog);
     el('btnToggleKeys').addEventListener('click', function () { showKeys = !showKeys; renderLocalMcpTab(); });
     el('btnRegenKeys').addEventListener('click', openRegenKeysModal);
+    el('guidesContainer').addEventListener('click', function (ev) {
+      var button = ev.target.closest('[data-connect]');
+      if (!button) return;
+      ev.preventDefault(); // The button sits in the line that opens the card.
+      connectApp(button.getAttribute('data-connect'), button.parentNode.getAttribute('data-name'));
+    });
     el('btnCopyLocalUrl').addEventListener('click', function () {
       var port = (state && state.config && state.config.port) ? state.config.port : 8123;
       copyText('http://127.0.0.1:' + port + '/mcp', 'Local MCP URL');

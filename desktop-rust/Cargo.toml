@@ -1,6 +1,6 @@
 [package]
 name = "ai-handoff-mcp-app"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "AI Handoff MCP — Native Windows Desktop App with System Tray"
 
@@ -16,6 +16,9 @@ ureq = "2"
 base64 = "0.22"
 getrandom = "0.2"
 chrono = "0.4"
+# Change one entry in the settings of other programs and keep the rest as it is, comments included.
+jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
+toml_edit = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 # Same version that rfd, muda and tray-icon already use.

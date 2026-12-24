@@ -1,7 +1,8 @@
 use crate::access::{self, Access};
+use crate::agy;
 use crate::env_config::home_dir;
 use crate::hub::{append_audit_event, CreateTaskInput, Ending, HubStore};
-use crate::process::{for_each_line, hide_window, kill_and_reap};
+use crate::process::{for_each_line, hide_window, kill_and_reap, output_within};
 use crate::project::clean_project_dir;
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ use std::os::windows::process::CommandExt;
 const MAX_PIPELINE_LOG_LINES: usize = 500;
 const MAX_OUTPUT_CAPTURE_BYTES: usize = 65_536;
 const MAX_SUMMARY_CHARS: usize = 1_500;
+/// agy says that it needs up to 30 seconds to end after its answer.
+const MAX_WAIT_AFTER_ANSWER: Duration = Duration::from_secs(45);
 pub const DEFAULT_MAX_STEPS: usize = 5;
 pub const MIN_MAX_STEPS: usize = 1;
 pub const MAX_MAX_STEPS: usize = 10;
@@ -30,7 +33,10 @@ pub const MAX_STEP_TIMEOUT_SEC: u64 = 1_800;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CliToolInfo {
+    /// The step it can run: "claude", "codex" or "gemini".
     pub id: String,
+    /// The command it starts. For "gemini" that is "agy", or "gemini" where only the older CLI is installed.
+    pub program: String,
     pub name: String,
     pub found: bool,
     pub path: Option<String>,
@@ -287,12 +293,12 @@ impl PipelineManager {
         // Refresh tools once before launching so missing binaries fail fast with clear error.
         let tools = self.refresh_tools();
         for (ai, _) in &steps {
-            if !tools.iter().any(|t| &t.id == ai && t.found) {
+            if let Some(missing) = tools.iter().find(|t| &t.id == ai && !t.found) {
                 return Err((
                     400,
                     format!(
-                        "Không tìm thấy '{}' CLI trên máy. Vui lòng cài đặt rồi bấm Quét lại CLI.",
-                        ai
+                        "Không tìm thấy {} ({}) trên máy. Cài xong, bấm Quét lại App & CLI trong Cài đặt.",
+                        missing.name, missing.program
                     ),
                 ));
             }
@@ -551,6 +557,11 @@ impl Run {
             previous.map(|(_, summary)| summary.as_str()),
             &self.working_dir.to_string_lossy(),
         );
+        let reply = (tool.program == agy::PROGRAM).then(|| Arc::new(Mutex::new(agy::Reply::default())));
+        let input = match reply {
+            Some(_) => agy::message(&prompt, self.auto_approve),
+            None => prompt,
+        };
         let codex_out_file = (ai == "codex")
             .then(|| std::env::temp_dir().join(format!("ai_handoff_codex_{}_{}.txt", self.id, step_num)));
 
@@ -567,21 +578,21 @@ impl Run {
         let started = Instant::now();
         let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(err) => return (None, failed(format!("Không thể khởi chạy {} CLI: {}", ai, err))),
+            Err(err) => return (None, failed(format!("Không thể khởi chạy {}: {}", tool.name, err))),
         };
 
-        // Write the prompt from its own thread so a full pipe cannot block the step.
+        // Write the message from its own thread so a full pipe cannot block the step.
         if let Some(mut stdin) = child.stdin.take() {
             thread::spawn(move || {
-                let _ = stdin.write_all(prompt.as_bytes());
+                let _ = stdin.write_all(input.as_bytes());
                 let _ = stdin.flush();
             });
         }
         let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
         let readers = [
-            child.stdout.take().map(|pipe| self.follow(pipe, tag.to_string(), &stdout)),
-            child.stderr.take().map(|pipe| self.follow(pipe, format!("{} [stderr]", tag), &stderr)),
+            child.stdout.take().map(|pipe| self.follow(pipe, tag.to_string(), &stdout, reply.clone())),
+            child.stderr.take().map(|pipe| self.follow(pipe, format!("{} [stderr]", tag), &stderr, None)),
         ];
 
         let mut cut_short = None;
@@ -609,6 +620,11 @@ impl Run {
                 kill_and_reap(&mut child);
                 break None;
             }
+            let answered = reply.as_ref().and_then(|r| r.lock().unwrap().time_since_answer());
+            if answered.is_some_and(|ago| ago >= MAX_WAIT_AFTER_ANSWER) {
+                kill_and_reap(&mut child);
+                break Some(0);
+            }
             thread::sleep(Duration::from_millis(150));
         };
         // A program the CLI left in the background can keep the pipes open: do not wait for it.
@@ -631,36 +647,60 @@ impl Run {
         }
 
         let text = |buf: &Arc<Mutex<Vec<u8>>>| strip_ansi(&String::from_utf8_lossy(&buf.lock().unwrap())).trim().to_string();
-        let output = codex_summary
-            .or_else(|| Some(text(&stdout)).filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| text(&stderr));
+        let code = exit_code.map_or("?".to_string(), |c| c.to_string());
+        let exited = format!("Bước {}/{} ({}) thoát với mã {}.", step_num, self.total, tool.program, code);
+        // What the CLI said, and the app's own words for the problem if there was one.
+        let (output, problem) = match &reply {
+            Some(reply) => reply.lock().unwrap().outcome(exit_code, &text(&stderr), exited),
+            None => {
+                let output = codex_summary
+                    .or_else(|| Some(text(&stdout)).filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| text(&stderr));
+                (output, (exit_code != Some(0)).then_some(exited))
+            }
+        };
         let summary = trim_tail_chars(&output, MAX_SUMMARY_CHARS);
-
-        if exit_code == Some(0) {
-            let summary = if summary.is_empty() {
-                format!("{} đã hoàn thành bước {}/{} (exit 0).", ai, step_num, self.total)
-            } else {
-                summary
+        let Some(for_log) = problem else {
+            let summary = match summary.is_empty() {
+                true => format!("{} đã hoàn thành bước {}/{} (exit 0).", tool.program, step_num, self.total),
+                false => summary,
             };
             return (exit_code, StepEnd::Done { summary });
-        }
-        let code = exit_code.map_or("?".to_string(), |c| c.to_string());
-        let for_log = format!("Bước {}/{} ({}) thoát với mã {}.", step_num, self.total, ai, code);
-        let message = if summary.is_empty() {
-            for_log.clone()
-        } else {
-            format!("{} {}", for_log, truncate_chars(&summary, 280))
         };
+        let said = truncate_chars(&summary, 280);
+        let mut message = for_log.clone();
+        for part in [said.as_str(), if tool.program == "gemini" { GEMINI_CLI_NOTE } else { "" }] {
+            if !part.is_empty() {
+                message.push(' ');
+                message.push_str(part);
+            }
+        }
         (exit_code, StepEnd::Failed { message, for_log })
     }
 
-    /// Copy a pipe line by line to the live log and to a capped buffer.
-    fn follow(&self, pipe: impl std::io::Read + Send + 'static, tag: String, buffer: &Arc<Mutex<Vec<u8>>>) -> JoinHandle<()> {
+    /// Copy a pipe line by line to the live log and to a capped buffer. What agy prints goes to `reply`,
+    /// which turns its events into text.
+    fn follow(
+        &self,
+        pipe: impl std::io::Read + Send + 'static,
+        tag: String,
+        buffer: &Arc<Mutex<Vec<u8>>>,
+        reply: Option<Arc<Mutex<agy::Reply>>>,
+    ) -> JoinHandle<()> {
         let (inner, buffer) = (Arc::clone(&self.inner), Arc::clone(buffer));
         thread::spawn(move || {
             for_each_line(pipe, |line| {
-                append_capped_bytes(&buffer, line.as_bytes(), MAX_OUTPUT_CAPTURE_BYTES);
-                inner.lock().unwrap().push_log(&format!("{} {}", tag, line));
+                let shown = match &reply {
+                    Some(reply) => reply.lock().unwrap().read(line),
+                    None => {
+                        append_capped_bytes(&buffer, line.as_bytes(), MAX_OUTPUT_CAPTURE_BYTES);
+                        vec![line.to_string()]
+                    }
+                };
+                let mut inner = inner.lock().unwrap();
+                for line in shown.iter().filter(|line| !line.trim().is_empty()) {
+                    inner.push_log(&format!("{} {}", tag, line));
+                }
             })
         })
     }
@@ -873,7 +913,8 @@ pub fn build_cli_command(
     };
 
     let mut args: Vec<String> = Vec::new();
-    match tool.id.as_str() {
+    match tool.program.as_str() {
+        agy::PROGRAM => args = agy::args(working_dir, auto_approve),
         "claude" => {
             // Claude Code v2.1.330: -p/--print reads prompt from stdin when omitted as positional arg.
             args.push("-p".to_string());
@@ -968,27 +1009,36 @@ fn build_windows_cmd_script_command(script_path: &str, args: &[String]) -> Comma
     cmd
 }
 
+/// Every step with the programs that can run it, the preferred one first.
+const KNOWN_CLIS: [(&str, &[(&str, &str)]); 3] = [
+    ("claude", &[("claude", "Claude CLI")]),
+    ("codex", &[("codex", "Codex CLI")]),
+    ("gemini", &[(agy::PROGRAM, "Antigravity CLI"), ("gemini", "Gemini CLI")]),
+];
+
+pub const GEMINI_CLI_NOTE: &str =
+    "Google đã ngừng Gemini CLI cho tài khoản cá nhân từ 18/6/2026, nên hãy cài Antigravity CLI (agy).";
+
 fn detect_all_clis() -> Vec<CliToolInfo> {
-    let known = [("claude", "Claude CLI"), ("codex", "Codex CLI"), ("gemini", "Gemini CLI")];
-    let lookups = known.map(|(id, name)| thread::spawn(move || detect_cli(id, name)));
+    let lookups = KNOWN_CLIS.map(|(id, programs)| thread::spawn(move || detect_cli(id, programs)));
     lookups.into_iter().filter_map(|lookup| lookup.join().ok()).collect()
 }
 
 /// First program with this name in the given folders.
-fn find_in_folders(id: &str, folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+fn find_in_folders(program: &str, folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     // npm also installs a shell script without extension, which Windows cannot start.
     let extensions: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
     folders
-        .filter(|folder| folder.is_absolute())
-        .flat_map(|folder| extensions.iter().map(move |ext| folder.join(format!("{}{}", id, ext))))
+        .filter(|folder| folder.is_absolute() && !(program == agy::PROGRAM && agy::is_editor_folder(folder)))
+        .flat_map(|folder| extensions.iter().map(move |ext| folder.join(format!("{}{}", program, ext))))
         .find(|file| file.is_file())
 }
 
-fn find_cli_binary(id: &str) -> Option<PathBuf> {
+fn find_cli_binary(program: &str) -> Option<PathBuf> {
     // 1. PATH. Not with `where`: it prints in the console's code page, which has no letters such as
     //    "ử", so a CLI below a folder with such a name was missed.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(found) = find_in_folders(id, std::env::split_paths(&path)) {
+    if let Some(found) = find_in_folders(program, std::env::split_paths(&path)) {
         return Some(found);
     }
 
@@ -1001,7 +1051,7 @@ fn find_cli_binary(id: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("AppData").join("Roaming"));
 
-    let extras: Vec<PathBuf> = match id {
+    let extras: Vec<PathBuf> = match program {
         "claude" => vec![
             home.join(".local").join("bin").join("claude.exe"),
             app_data.join("npm").join("claude.cmd"),
@@ -1014,6 +1064,10 @@ fn find_cli_binary(id: &str) -> Option<PathBuf> {
                 .join("bin")
                 .join("codex.exe"),
             app_data.join("npm").join("codex.cmd"),
+        ],
+        agy::PROGRAM => vec![
+            local_app_data.join("agy").join("bin").join("agy.exe"),
+            local_app_data.join("Microsoft").join("WinGet").join("Links").join("agy.exe"),
         ],
         "gemini" => vec![
             app_data.join("npm").join("gemini.cmd"),
@@ -1039,10 +1093,7 @@ fn query_cli_version(path: &Path) -> Option<String> {
         c.arg("--version");
         c
     };
-    cmd.stdin(Stdio::null());
-    hide_window(&mut cmd);
-
-    let output = cmd.output().ok()?;
+    let output = output_within(&mut cmd, Duration::from_secs(10))?;
     let combined = if !output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stdout).to_string()
     } else {
@@ -1056,25 +1107,16 @@ fn query_cli_version(path: &Path) -> Option<String> {
     Some(truncate_chars(&line, 80))
 }
 
-fn detect_cli(id: &str, name: &str) -> CliToolInfo {
-    match find_cli_binary(id) {
-        Some(path) => {
-            let version = query_cli_version(&path);
-            CliToolInfo {
-                id: id.to_string(),
-                name: name.to_string(),
-                found: true,
-                path: Some(clean_project_dir(&path.to_string_lossy())),
-                version,
-            }
-        }
-        None => CliToolInfo {
-            id: id.to_string(),
-            name: name.to_string(),
-            found: false,
-            path: None,
-            version: None,
-        },
+fn detect_cli(id: &str, programs: &[(&str, &str)]) -> CliToolInfo {
+    let installed = programs.iter().find_map(|known| find_cli_binary(known.0).map(|path| (known, path)));
+    let (program, name) = installed.as_ref().map_or(programs[0], |(known, _)| **known);
+    CliToolInfo {
+        id: id.to_string(),
+        program: program.to_string(),
+        name: name.to_string(),
+        found: installed.is_some(),
+        version: installed.as_ref().and_then(|(_, path)| query_cli_version(path)),
+        path: installed.map(|(_, path)| clean_project_dir(&path.to_string_lossy())),
     }
 }
 
@@ -1195,6 +1237,7 @@ mod tests {
             }
             let tool = CliToolInfo {
                 id: "claude".to_string(),
+                program: "claude".to_string(),
                 name: "Claude CLI".to_string(),
                 found: true,
                 path: Some(file.to_string_lossy().to_string()),
@@ -1313,6 +1356,15 @@ mod tests {
         let expected = if cfg!(windows) { accented.join("claude.cmd") } else { plain.join("claude") };
         assert_eq!(find("claude"), Some(expected));
         assert_eq!(find("gemini"), None);
+
+        // The Antigravity editor has a launcher with the name of the CLI.
+        let file = if cfg!(windows) { "agy.exe" } else { "agy" };
+        let (editor, cli) = (dir.join("Programs/Antigravity/bin"), dir.join("agy/bin"));
+        for folder in [&editor, &cli] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join(file), "").unwrap();
+        }
+        assert_eq!(find_in_folders("agy", [editor, cli.clone()].into_iter()), Some(cli.join(file)));
     }
 
     #[test]
@@ -1354,6 +1406,7 @@ mod tests {
     fn cli_and_pipeline_state_serialization_uses_camel_case() {
         let info = CliToolInfo {
             id: "claude".to_string(),
+            program: "claude".to_string(),
             name: "Claude CLI".to_string(),
             found: true,
             path: Some(r"C:\Users\ADMIN\.local\bin\claude.exe".to_string()),

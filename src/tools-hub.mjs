@@ -5,10 +5,11 @@ import { cleanProjectDir, isSameOrInside } from './project-scope.mjs';
 
 const PRIORITY = z.enum(['low', 'normal', 'high', 'urgent']);
 const TASK_ID = z
-  .union([z.number().int().positive(), z.string().min(1)])
+  .union([z.number().int().min(1), z.string().min(1)])
   .describe('Task ID (e.g. 1, "1", or "task-1")');
 const STATUS_FILTER = z.enum(['active', ...TASK_STATUSES, 'all']);
-const TEXT_LIST = z.union([z.array(z.string()), z.string()]).optional();
+/** A new object each time: a schema used twice in one tool is written as "$ref", which not every AI app resolves. */
+const textList = () => z.union([z.array(z.string()), z.string()]).optional();
 const PROJECT_DIR = z
   .string()
   .optional()
@@ -181,7 +182,7 @@ export function registerHubTools(server, { hubStore, audit, config }) {
       toAi: z.string().optional().describe('Filter by target AI name'),
       fromAi: z.string().optional().describe('Filter by sending AI name'),
       status: STATUS_FILTER.optional().describe('Filter by task status'),
-      limit: z.number().int().positive().max(500).optional().describe('Maximum number of tasks to return'),
+      limit: z.number().int().min(1).max(500).optional().describe('Maximum number of tasks to return'),
     },
     ({ toAi, fromAi, status, limit }, projectDir) => {
       const all = hubStore.listTasks({ toAi, fromAi, status, projectDir });
@@ -232,9 +233,9 @@ export function registerHubTools(server, { hubStore, audit, config }) {
     {
       ai: z.string().min(1).describe('Current AI name saving the checkpoint (e.g. claude, chatgpt, gemini)'),
       summary: z.string().min(1).describe('Concise summary of current state and progress'),
-      decisions: TEXT_LIST.describe('Key technical decisions made'),
-      modifiedFiles: TEXT_LIST.describe('Files created or modified'),
-      openIssues: TEXT_LIST.describe('Known bugs, blockers, or unresolved issues'),
+      decisions: textList().describe('Key technical decisions made'),
+      modifiedFiles: textList().describe('Files created or modified'),
+      openIssues: textList().describe('Known bugs, blockers, or unresolved issues'),
       nextFocus: z.string().optional().describe('What the next AI should focus on immediately'),
     },
     (args, projectDir) => hubStore.saveCheckpoint({ ...args, projectDir }),

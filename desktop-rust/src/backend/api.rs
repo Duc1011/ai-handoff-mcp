@@ -4,6 +4,7 @@
 use super::{internal, valid_active_project, ApiError, ApiResult, AppEvent, Backend};
 use crate::access;
 use crate::autostart;
+use crate::connect::{self, Folders};
 use crate::env_config::{
     canonical_clean_dir, generate_key, has_forwarding_header, strip_quotes, unique_paths, validate_app_token,
 };
@@ -171,6 +172,7 @@ impl Backend {
         match (method, path.as_str()) {
             (Method::Get, "/api/ping") => respond_json(req, Ok(json!({ "ok": true, "app": "ai-handoff-mcp-rust" }))),
             (Method::Get, "/api/state") => respond_json(req, self.state()),
+            (Method::Get, "/api/connections") => respond_json(req, self.connections()),
             (Method::Get, "/api/hub/unassigned") => {
                 let records = self.hub.unassigned_records().map_err(internal);
                 respond_json(req, records.map(|records| json!({ "records": records })));
@@ -199,6 +201,7 @@ impl Backend {
             }
             "/api/config" => self.save_config(body),
             "/api/keys/regenerate" => self.regenerate_key(),
+            "/api/connections/connect" => self.connect_app(text(body, "id")),
             "/api/fallback-order" => {
                 let order = router::parse_fallback_order(order(body).as_deref());
                 self.change_config(false, |cfg| {
@@ -434,6 +437,34 @@ impl Backend {
             self.start_server()?;
         }
         Ok(json!({ "ok": true, "apiKey": key, "restarted": restarted }))
+    }
+
+    /// What an AI app needs to reach this app's server.
+    fn mcp_server(&self) -> Result<connect::Server, ApiError> {
+        let cfg = self.config()?;
+        Ok(connect::Server {
+            url: format!("http://127.0.0.1:{}/mcp", cfg.port),
+            key: cfg.api_key,
+            script: self.server_file.to_string_lossy().to_string(),
+            env_file: self.env_file.to_string_lossy().to_string(),
+        })
+    }
+
+    fn connections(&self) -> ApiResult {
+        Ok(json!({ "connections": connect::connections(&Folders::of_user(), &self.mcp_server()?) }))
+    }
+
+    /// Add this app's server to the settings of one AI app.
+    fn connect_app(&self, id: &str) -> ApiResult {
+        if id == "claude" && !self.headless && connect::claude_desktop_is_running() {
+            return Err((409, "Claude Desktop đang chạy và có thể ghi đè cấu hình. Hãy thoát hẳn nó, kể cả ở khay hệ thống, rồi bấm lại.".to_string()));
+        }
+        let written = connect::connect(id, &Folders::of_user(), &self.mcp_server()?).map_err(|reason| (409, reason))?;
+        for (i, file) in written.files.iter().enumerate() {
+            let backup = written.backups.get(i).map(|b| format!(" Bản cũ: {}", b)).unwrap_or_default();
+            self.log(&format!("Đã kết nối {} trong {}.{}", written.name, file, backup));
+        }
+        Ok(json!({ "ok": true, "written": written, "connections": self.connections()?["connections"] }))
     }
 
     /// Open the dashboard in the browser, signed in with a one-time ticket instead of the key.

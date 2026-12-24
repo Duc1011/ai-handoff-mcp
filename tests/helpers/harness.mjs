@@ -150,7 +150,7 @@ export class Workspace {
     fs.mkdirSync(this.cliBin, { recursive: true });
     fs.mkdirSync(path.join(this.home, 'AppData', 'Local'), { recursive: true });
     fs.mkdirSync(this.cliDir);
-    for (const name of ['claude', 'codex', 'gemini']) this.installFakeCli(name);
+    for (const name of ['claude', 'codex', 'agy', 'gemini']) this.installFakeCli(name);
 
     // Node on its own: its usual folder can hold real CLIs as well. A copy, because Windows does not
     // delete a hard link to a program that is running, and this very program is.
@@ -204,7 +204,7 @@ export class Workspace {
   childEnv(extra = {}) {
     const env = {};
     for (const [k, v] of Object.entries(process.env)) {
-      if (k === 'PORT' || k.startsWith('MCP_') || k.toUpperCase() === 'PATH' || /_(API_KEY|TOKEN)$/i.test(k)) continue;
+      if (k === 'PORT' || k.startsWith('MCP_') || /^(PATH|CODEX_HOME)$/i.test(k) || /_(API_KEY|TOKEN)$/i.test(k)) continue;
       env[k] = v;
     }
     const windows = process.env.SystemRoot ?? 'C:\\Windows';

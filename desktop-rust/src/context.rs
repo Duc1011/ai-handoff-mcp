@@ -444,11 +444,16 @@ pub fn build_switch_prompt(
     let note = user_note.trim();
     let images = clean_list(image_paths);
 
-    if pack_style.trim().eq_ignore_ascii_case("mcp") {
+    // "cli" is the same message for a program that must not be asked to call Local MCP.
+    let by_mcp = pack_style.trim().eq_ignore_ascii_case("mcp");
+    if by_mcp || pack_style.trim().eq_ignore_ascii_case("cli") {
+        let task_id = task_id.filter(|_| by_mcp);
         let mut lines = Vec::new();
         lines.push(format!(
-            "[Chuyển giao cho {} — Local MCP] Nhiệm vụ: {}",
-            ai_name, mode_label
+            "[Chuyển giao cho {}{}] Nhiệm vụ: {}",
+            ai_name,
+            if by_mcp { " — Local MCP" } else { "" },
+            mode_label
         ));
         if !project_dir.is_empty() {
             let branch_suffix = match (snapshot.is_git_repo, snapshot.branch.as_deref()) {
@@ -509,7 +514,10 @@ pub fn build_switch_prompt(
         }
 
         if !images.is_empty() {
-            lines.push("Ảnh đính kèm (gọi Local MCP `read_image` để xem):".to_string());
+            lines.push(format!(
+                "Ảnh đính kèm ({}):",
+                if by_mcp { "gọi Local MCP `read_image` để xem" } else { "mở file để xem" }
+            ));
             for img in &images {
                 lines.push(format!("- {}", img));
             }
@@ -519,12 +527,12 @@ pub fn build_switch_prompt(
             lines.push(format!("Yêu cầu cụ thể: {}", note));
         }
 
-        if !project_dir.is_empty() {
+        if by_mcp && !project_dir.is_empty() {
             lines.push(format!(
                 "→ Hãy gọi Local MCP tool `get_handoff_context` với projectDir=\"{}\" để lấy đầy đủ ngữ cảnh chung.",
                 project_dir
             ));
-        } else {
+        } else if by_mcp {
             lines.push(
                 "→ Hãy gọi Local MCP tool `get_handoff_context` để lấy đầy đủ ngữ cảnh chung."
                     .to_string(),
@@ -819,6 +827,15 @@ mod tests {
         assert!(!prompt.contains("DIFF_EXCERPT_SENTINEL"));
         assert!(prompt.chars().count() < 1000);
         assert!(!prompt.to_lowercase().contains("token"));
+
+        let (summary, note) = (Some("Đang làm chức năng đăng nhập"), "Ưu tiên sửa bug lưu file");
+        let cli = build_switch_prompt("gemini", "continue", "cli", &snapshot, summary, None, &[], &[], None, note, &images, Some(7));
+        for part in ["Đang làm chức năng đăng nhập", "- [M] src/main.rs", "C:\\demo\\shot.png", "Ưu tiên sửa bug lưu file", "Hãy tiếp tục làm"] {
+            assert!(cli.contains(part), "{part}");
+        }
+        for tool in ["MCP", "get_handoff_context", "read_image", "complete_task", "#7", "SENTINEL"] {
+            assert!(!cli.contains(tool), "{tool}");
+        }
 
         let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
         assert!(!serialized.to_lowercase().contains("token"));

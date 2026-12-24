@@ -38,6 +38,30 @@ function setCorsHeaders(res) {
   res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
 }
 
+/** Tools that change nothing. */
+const READS = new Set([
+  'get_handoff_context', 'get_project_brief', 'get_my_tasks', 'list_handoff_history', 'read_shared_note', 'list_shared_notes',
+  'list_directory', 'directory_tree', 'read_file', 'read_multiple_files', 'read_image', 'file_info', 'exists',
+  'find_files', 'grep', 'diff_files', 'get_platform_info',
+]);
+/** Tools that add something or move a task on, and never replace or remove what is there. */
+const ADDS = new Set([
+  'handoff_task', 'claim_task', 'complete_task', 'add_task_note', 'save_checkpoint', 'append_to_file', 'create_directory',
+]);
+
+/**
+ * What a tool does to the computer. AI apps go by this to decide when to ask the user, and Antigravity
+ * CLI in Auto mode runs a tool without asking only if it says that it just reads.
+ */
+function toolHints(name) {
+  const reads = READS.has(name);
+  return {
+    readOnlyHint: reads,
+    destructiveHint: !reads && !ADDS.has(name),
+    openWorldHint: name === 'run_command',
+  };
+}
+
 /**
  * One MCP server with all tools. Every call first picks up changes to .env, so a long-running
  * stdio server follows project switches and permission changes made in the desktop app.
@@ -46,7 +70,7 @@ export function createMcpServer({ runtime, audit, hubStore }) {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
   const tools = {
     tool: (name, description, schema, handler) =>
-      server.tool(name, description, schema, async (args, extra) => {
+      server.registerTool(name, { description, inputSchema: schema, annotations: toolHints(name) }, async (args, extra) => {
         const problem = runtime.refresh();
         if (problem) {
           return { isError: true, content: [{ type: 'text', text: `[INVALID_CONFIG] ${problem}` }] };

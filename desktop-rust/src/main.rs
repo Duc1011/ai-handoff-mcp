@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod access;
+mod agy;
 mod autostart;
 mod backend;
+mod connect;
 mod context;
 mod env_config;
 mod hub;

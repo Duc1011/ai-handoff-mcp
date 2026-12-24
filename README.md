@@ -1,25 +1,25 @@
 # AI Handoff MCP
 
-**Ứng dụng Windows và Local MCP Server** giúp bàn giao công việc liền mạch giữa **Claude**, **ChatGPT / Codex** và **Gemini** xoay quanh **4 trụ cột**:
+**Ứng dụng Windows và Local MCP Server** giúp bàn giao công việc liền mạch giữa **Claude**, **ChatGPT / Codex** và **Gemini / Antigravity** xoay quanh **4 trụ cột**:
 
 > **Local MCP · CLI · Checkpoint · Audit Log**
 
 Server chỉ nghe trên máy bạn (`http://127.0.0.1:8123/mcp`). Lịch sử bàn giao và nhật ký lưu trong thư mục `data` cạnh ứng dụng.
 
-> **Nội dung nào vẫn ra khỏi máy?** Ứng dụng này không tự gửi gì ra Internet. Nhưng app và CLI của từng AI (Claude, ChatGPT / Codex, Gemini, Cursor...) là dịch vụ bên ngoài. Lời nhắn bàn giao, file AI đọc qua MCP và kết quả lệnh sẽ được gửi tới nhà cung cấp của AI bạn chọn, theo chính sách của họ.
+> **Nội dung nào vẫn ra khỏi máy?** Ứng dụng này không tự gửi gì ra Internet. Nhưng app và CLI của từng AI (Claude, ChatGPT / Codex, Gemini, Antigravity, Cursor...) là dịch vụ bên ngoài. Lời nhắn bàn giao, file AI đọc qua MCP và kết quả lệnh sẽ được gửi tới nhà cung cấp của AI bạn chọn, theo chính sách của họ.
 
 ---
 
 ## Tính năng
 
 - **Local MCP**: Địa chỉ cố định `http://127.0.0.1:8123/mcp`, xác thực bằng Bearer Key, dán cấu hình một lần. Hỗ trợ cả chế độ `stdio`.
-- **CLI**: Chạy `claude`, `codex`, `gemini` CLI ngay trong ứng dụng, xem output trực tiếp và dừng bất cứ lúc nào. Mỗi lần bàn giao có một task, và trạng thái của task theo sát kết quả: xong, lỗi hoặc đã dừng.
+- **CLI**: Chạy `claude`, `codex` hoặc `agy` (Antigravity CLI) ngay trong ứng dụng, xem output trực tiếp và dừng bất cứ lúc nào. Mỗi lần bàn giao có một task, và trạng thái của task theo sát kết quả: xong, lỗi hoặc đã dừng.
 - **Checkpoint**: AI lưu trạng thái ca làm việc (`save_checkpoint`) để AI kế tiếp nắm bối cảnh bằng một lệnh (`get_handoff_context`).
 - **Audit Log**: Theo dõi mọi tool MCP mà AI đã gọi: thời gian, trạng thái, đường dẫn. Nội dung lệnh và đoạn mã chỉ được lưu khi bạn bật.
 - **Mỗi dự án một phạm vi**: AI chỉ truy cập được dự án đang mở. Task, checkpoint, ghi chú và tóm tắt của dự án này không lẫn sang dự án khác.
 - **Quét bối cảnh Git / file**: Nhận diện branch, file thay đổi và diff rút gọn, hoặc file mới sửa với thư mục thường.
 - **Đính kèm ảnh**: Báo ngay khi chọn nếu AI không đọc được ảnh, ví dụ ảnh nằm ngoài thư mục dự án.
-- **Pipeline CLI nhiều bước**: Chạy chuỗi `claude`, `codex`, `gemini` có giới hạn bước, timeout và nút dừng.
+- **Pipeline CLI nhiều bước**: Chạy chuỗi `claude`, `codex`, `agy` có giới hạn bước, timeout và nút dừng.
 - **Dashboard Kanban**: Mở từ **Cài đặt → Local MCP → Mở Dashboard**.
 
 ---
@@ -29,7 +29,7 @@ Server chỉ nghe trên máy bạn (`http://127.0.0.1:8123/mcp`). Lịch sử b�
 1. Tải `AI-Handoff-MCP-v<phiên bản>-win-x64.zip` từ mục [Releases](https://github.com/Duc1011/ai-handoff-mcp/releases), kèm `SHA256SUMS.txt` để đối chiếu.
 2. Giải nén vào một thư mục cố định, ví dụ `C:\ai-handoff-mcp`.
 3. Chạy `AI-Handoff-MCP.exe` và chọn thư mục dự án. App tự tạo cấu hình và bật Local MCP Server.
-4. Mở **Cài đặt → Local MCP** để chép cấu hình cho Claude Desktop, ChatGPT / Codex, Gemini CLI, Antigravity, Cursor hoặc VS Code. Mỗi ứng dụng dùng một định dạng riêng.
+4. Mở **Cài đặt → Local MCP** và bấm **Tự kết nối** ở ứng dụng bạn dùng: Claude Desktop, ChatGPT / Codex, Antigravity, Gemini CLI, Cursor hoặc VS Code. Khởi động lại ứng dụng đó là xong.
 
 **Yêu cầu**: Windows 10/11 (x64), WebView2 Runtime (có sẵn trên Windows 11), Node.js `>= 20.12.0` trong `PATH`.
 

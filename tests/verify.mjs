@@ -1115,6 +1115,21 @@ async function main() {
       }
     });
 
+    await runTest('every tool says what it does, and its parameters use plain JSON Schema', async () => {
+      const list = await mcpCall({ ...bearerCtx, method: 'tools/list', params: {} });
+      const { tools } = list.json.result;
+      const named = (hint) => tools.filter((t) => t.annotations?.[hint]).map((t) => t.name).sort();
+      assert.deepEqual(named('readOnlyHint'), [
+        'diff_files', 'directory_tree', 'exists', 'file_info', 'find_files', 'get_handoff_context', 'get_my_tasks',
+        'get_platform_info', 'get_project_brief', 'grep', 'list_directory', 'list_handoff_history', 'list_shared_notes',
+        'read_file', 'read_image', 'read_multiple_files', 'read_shared_note',
+      ]);
+      const replacing = ['copy', 'delete', 'move', 'patch_file', 'run_command', 'save_shared_note', 'set_project_brief', 'write_file'];
+      assert.deepEqual(named('destructiveHint'), replacing);
+      const schemas = JSON.stringify(tools.map((t) => t.inputSchema));
+      for (const word of ['$ref', 'exclusiveMinimum']) assert.ok(!schemas.includes(`"${word}"`), word);
+    });
+
     await runTest('Hub tools E2E over HTTP MCP (claude -> chatgpt -> gemini)', async () => {
       const briefRes = await callTool(bearerCtx, 'set_project_brief', {
         title: 'MCP E2E Brief Title',

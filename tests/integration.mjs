@@ -55,6 +55,14 @@ function hasWebView2() {
 }
 
 /** Hand the project over to an AI's CLI and wait until the stand-in CLI has received the message. */
+/** The settings that the page shows for each AI app. Its own function writes them, exactly as it is served. */
+async function shownSettings(app, by) {
+  const [source] = (await app.raw('GET', '/')).text.match(/ {2}function connectionGuides\([\s\S]*?\n {2}\}\n/);
+  const { apiKey } = (await app.state()).config;
+  const guides = new Function('state', `${source}; return connectionGuides;`)(await app.state());
+  return Object.fromEntries(guides(`http://127.0.0.1:${app.port}/mcp`, apiKey).map((g) => [g[by], g.text]));
+}
+
 async function handOffToCli(app, targetAi, mode, extra = {}) {
   ws.clearCliCalls();
   ws.setCliMode(mode);
@@ -360,10 +368,7 @@ try {
     await app.selectProject(A);
     const url = `http://127.0.0.1:${app.port}/mcp`;
 
-    // The page writes these texts, so take its function exactly as it is served.
-    const [source] = (await app.raw('GET', '/')).text.match(/ {2}function connectionGuides\([\s\S]*?\n {2}\}\n/);
-    const guides = new Function('state', `${source}; return connectionGuides;`)(await app.state())(url, app.apiKey);
-    const text = Object.fromEntries(guides.map((g) => [g.title, g.text]));
+    const text = await shownSettings(app, 'title');
 
     // Claude Desktop starts the server itself, from a folder of its own. Its file takes no URL.
     const claude = JSON.parse(text['Claude Desktop']).mcpServers['ai-handoff'];
@@ -382,6 +387,80 @@ try {
     );
     assert.equal((await (await app.mcp()).call('get_handoff_context')).project, A);
     await stdio.close();
+    await app.quit();
+  });
+
+  await test('one click connects each AI app and changes nothing else in its settings', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('connect-a');
+    await app.selectProject(A);
+    const [home, roaming] = [ws.home, path.join(ws.home, 'AppData', 'Roaming')];
+    const settings = {
+      claude: [path.join(roaming, 'Claude', 'claude_desktop_config.json'), '{\n  "scale": 1.5,\n  "mcpServers": { "other": { "command": "x" } }\n}\n'],
+      codex: [path.join(home, '.codex', 'config.toml'), 'model = "gpt" # mine\n\n[mcp_servers.other]\ncommand = "x"\n'],
+      antigravity: [path.join(home, '.gemini', 'config', 'mcp_config.json'), '{\r\n  // mine\r\n  "mcpServers": {}\r\n}\r\n'],
+      'gemini-cli': [path.join(home, '.gemini', 'settings.json'), '{"theme": "tối"}'],
+      cursor: [path.join(home, '.cursor', 'mcp.json'), ''],
+      vscode: [path.join(roaming, 'Code', 'User', 'mcp.json'), '{"servers": {}, "inputs": []}'],
+    };
+    const ids = Object.keys(settings);
+    const states = async () => {
+      const { connections } = (await app.raw('GET', '/api/connections')).json;
+      return Object.fromEntries(connections.map((c) => [c.id, c.state]));
+    };
+    const all = (state) => Object.fromEntries(ids.map((id) => [id, state]));
+    try {
+      assert.deepEqual(await states(), all('absent'));
+      await assert.rejects(app.post('/api/connections/connect', { id: 'cursor' }), /Không thấy Cursor/);
+      for (const [file, before] of Object.values(settings)) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, before);
+      }
+      assert.deepEqual(await states(), all('missing'));
+
+      const shown = await shownSettings(app, 'id');
+      const written = {};
+      for (const id of ids) {
+        const [file, before] = settings[id];
+        const res = await app.post('/api/connections/connect', { id });
+        assert.deepEqual(res.written.files, [file]);
+        assert.equal(fs.readFileSync(res.written.backups[0], 'utf8'), before, `${id}: the old settings are kept`);
+        const after = fs.readFileSync(file, 'utf8');
+        if (id === 'codex') {
+          assert.equal(after, `${before}\n${shown.codex}\n`);
+          continue;
+        }
+        // The same entry as the one shown for pasting by hand, beside what was there before.
+        const [root] = Object.keys(JSON.parse(shown[id]));
+        const plain = (text) => JSON.parse(text.replace('// mine', '') || '{}');
+        written[id] = JSON.parse(shown[id])[root]['ai-handoff'];
+        const expected = plain(before);
+        expected[root] = { ...expected[root], 'ai-handoff': written[id] };
+        assert.deepEqual(plain(after), expected, id);
+      }
+      assert.ok(fs.readFileSync(settings.antigravity[0], 'utf8').startsWith('{\r\n  // mine\r\n'));
+      assert.deepEqual(await states(), all('connected'));
+      assert.deepEqual((await app.post('/api/connections/connect', { id: 'vscode' })).written.files, [], 'nothing left to do');
+
+      // What was written really leads to the open project.
+      const stdio = await app.mcpStdio({ launch: { ...written.claude, cwd: ws.home } });
+      assert.equal((await stdio.call('get_handoff_context')).project, A);
+      await stdio.close();
+
+      // A new key leaves the ones that use it behind, until they are connected again.
+      await app.post('/api/keys/regenerate');
+      assert.deepEqual(await states(), { ...all('outdated'), claude: 'connected' });
+      await app.post('/api/connections/connect', { id: 'antigravity' });
+      const { serverUrl, headers } = JSON.parse(fs.readFileSync(settings.antigravity[0], 'utf8').replace('// mine', '')).mcpServers['ai-handoff'];
+      const { port, pathname } = new URL(serverUrl);
+      const list = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} };
+      const accept = { Accept: 'application/json, text/event-stream' };
+      const answer = await httpJson({ port, method: 'POST', reqPath: pathname, headers: { ...headers, ...accept }, body: list });
+      assert.equal(answer.status, 200, answer.text.slice(0, 200));
+    } finally {
+      for (const name of ['.codex', '.gemini', '.cursor']) fs.rmSync(path.join(home, name), { recursive: true, force: true });
+      for (const name of ['Claude', 'Code']) fs.rmSync(path.join(roaming, name), { recursive: true, force: true });
+    }
     await app.quit();
   });
 
@@ -479,21 +558,79 @@ try {
     assert.deepEqual(app.hubOnDisk().tasks.map((t) => [t.id, t.status]), [[first.taskId, 'cancelled'], [second.taskId, 'cancelled']]);
   });
 
+  await test('Antigravity CLI gets the message as JSON, and its own words decide how the task ends', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('agy-a');
+    await app.selectProject(A);
+    const mcp = await app.mcp();
+    await mcp.call('set_project_brief', { projectDir: A, rules: 'RULE_FOR_ALL' });
+
+    const first = await handOffToCli(app, 'gemini', 'ok');
+    assert.equal((await app.waitPipeline()).status, 'done');
+    assert.match(first.message, /Antigravity CLI/);
+    const [call] = ws.cliCalls();
+    assert.equal(call.name, 'agy', 'preferred over the older Gemini CLI');
+    for (const part of ['Do it', A, 'RULE_FOR_ALL']) assert.ok(call.prompt.includes(part), part);
+    // An MCP call can need a permission that nobody is there to give, and then its answer is lost.
+    assert.ok(!call.prompt.includes('get_handoff_context') && !call.prompt.includes('complete_task'));
+    assert.equal(call.args[call.args.indexOf('--add-dir') + 1], A);
+    assert.ok(!call.args.includes('--dangerously-skip-permissions'));
+    const { logs } = (await app.state()).cli.pipeline;
+    for (const shown of ['reads the project.', '▸ run_command: git status']) assert.ok(logs.some((l) => l.endsWith(shown)), shown);
+    assert.ok(!logs.some((l) => l.includes('step_update')), 'the log shows text, not JSON');
+
+    const lastTask = () => app.hubOnDisk().tasks.at(-1);
+    assert.deepEqual([lastTask().status, lastTask().resultSummary], ['done', 'FAKE_CLI agy finished SENTINEL_CLI_OUTPUT']);
+    // agy calls the first of these a success, with exit code 0.
+    for (const [mode, expected] of [
+      ['refused', /cần bạn duyệt: RunCommand.*agy --conversation 0/],
+      ['signed-out', /chưa đăng nhập.*agy login/],
+      ['old', /quá cũ.*agy update/],
+      ['fail', /thoát với mã 3.*model failed/],
+    ]) {
+      ws.setCliMode(mode);
+      await app.post('/api/handoff/switch', { targetAi: 'gemini', instruction: 'Do it', order: ['cli'] });
+      assert.equal((await app.waitPipeline()).status, 'failed', mode);
+      assert.equal(lastTask().status, 'failed', mode);
+      assert.match(lastTask().notes.at(-1).note, expected);
+    }
+    await app.quit();
+  });
+
+  await test('without Antigravity CLI the card runs Gemini CLI, and says that Google retired it', async () => {
+    const app = await ws.app();
+    ws.removeFakeCli('agy');
+    try {
+      await app.start();
+      await app.selectProject(ws.project('gemini-a'));
+      const res = await handOffToCli(app, 'gemini', 'fail');
+      assert.match(res.message, /Gemini CLI/);
+      assert.equal((await app.waitPipeline()).status, 'failed');
+      assert.equal(ws.cliCalls()[0].name, 'gemini');
+      assert.match(app.hubOnDisk().tasks[0].notes.at(-1).note, /thoát với mã 3.*hãy cài Antigravity CLI/);
+      const card = (await app.state()).channels.find((c) => c.id === 'gemini');
+      assert.ok(card.cli.available && /hãy cài Antigravity CLI/.test(card.cli.detail));
+    } finally {
+      ws.installFakeCli('agy');
+    }
+    await app.quit();
+  });
+
   await test('a handoff that no channel accepts is closed with the reason', async () => {
     const app = await (await ws.app()).start();
     await app.selectProject(ws.project('nochannel-a'));
-    ws.removeFakeCli('gemini');
+    for (const name of ['agy', 'gemini']) ws.removeFakeCli(name);
     try {
       const res = await app.post('/api/handoff/switch', { targetAi: 'gemini', order: ['app', 'cli'] });
       assert.deepEqual([res.ok, res.usedChannel, res.attempts.length], [false, null, 2]);
       assert.ok(res.prompt.includes(`#${res.taskId}`), 'the message can still be sent by hand');
       const [task] = app.hubOnDisk().tasks;
       assert.equal(task.status, 'failed');
-      assert.match(task.notes.at(-1).note, /Không mở được kênh nào/);
+      assert.match(task.notes.at(-1).note, /Không mở được kênh nào.*Không tìm thấy Antigravity CLI \(agy\)/);
       const mcp = await app.mcp();
       assert.equal((await mcp.call('claim_task', { id: res.taskId, ai: 'gemini' })).status, 'in_progress', 'an AI can still take it');
     } finally {
-      ws.installFakeCli('gemini');
+      for (const name of ['agy', 'gemini']) ws.installFakeCli(name);
     }
     await app.quit();
   });

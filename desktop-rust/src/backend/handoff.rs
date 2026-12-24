@@ -5,7 +5,7 @@ use super::{internal, ApiError, ApiResult, Backend};
 use crate::context;
 use crate::env_config::EnvConfig;
 use crate::hub::{CreateTaskInput, Ending};
-use crate::pipeline::{PipelineStepInput, StartPipelineRequest};
+use crate::pipeline::{PipelineStepInput, StartPipelineRequest, MAX_STEP_TIMEOUT_SEC};
 use crate::project::folder_name;
 use crate::router;
 use serde_json::{json, Value};
@@ -16,6 +16,7 @@ struct Handoff<'a> {
     project: &'a str,
     target_ai: &'a str,
     prompt: &'a str,
+    cli_prompt: &'a str,
     cli_instruction: &'a str,
     auto_approve: bool,
     task_id: u64,
@@ -74,25 +75,41 @@ impl Backend {
             .map_err(|e| internal(format!("Chưa chuyển vì không lưu được task: {}", e)))?;
 
         let some = |s: &'_ str| (!s.trim().is_empty()).then(|| s.to_string());
-        let prompt = context::build_switch_prompt(
-            &target_ai,
-            &mode,
-            "mcp",
-            &snapshot,
-            some(&checkpoint.summary).as_deref(),
-            some(&checkpoint.ai).as_deref(),
-            &checkpoint.decisions,
-            &checkpoint.open_issues,
-            some(&checkpoint.next_focus).as_deref(),
-            instruction,
-            &images,
-            Some(task.id),
-        );
+        let message = |style: &str| {
+            context::build_switch_prompt(
+                &target_ai,
+                &mode,
+                style,
+                &snapshot,
+                some(&checkpoint.summary).as_deref(),
+                some(&checkpoint.ai).as_deref(),
+                &checkpoint.decisions,
+                &checkpoint.open_issues,
+                some(&checkpoint.next_focus).as_deref(),
+                instruction,
+                &images,
+                Some(task.id),
+            )
+        };
+        let prompt = message("mcp");
+        let mut cli_prompt = prompt.clone();
+        if target_ai == "gemini" {
+            // Antigravity CLI loses its answer when a call needs a permission that nobody is there to give,
+            // and MCP calls can need one. So this message brings along what the AI would ask Local MCP for.
+            let brief = self.hub.snapshot(&project).map_err(internal)?.brief;
+            cli_prompt = message("cli");
+            for (label, text) in [("Mục tiêu của dự án", &brief.goal), ("Quy tắc của dự án", &brief.rules)] {
+                if !text.trim().is_empty() {
+                    cli_prompt.push_str(&format!("\n{}: {}", label, text.trim()));
+                }
+            }
+        }
         let handoff = Handoff {
             cfg: &cfg,
             project: &project,
             target_ai: &target_ai,
             prompt: &prompt,
+            cli_prompt: &cli_prompt,
             cli_instruction: next_steps,
             auto_approve: flag(body, "autoApprove").unwrap_or(false),
             task_id: task.id,
@@ -147,17 +164,16 @@ impl Backend {
 
     /// Run the AI's CLI on the handoff's own task, so that its result lands there.
     fn run_cli(&self, handoff: &Handoff, first_choice: bool) -> Result<String, String> {
-        let (cli, label) = match handoff.target_ai {
-            "chatgpt" => ("codex", "Codex CLI"),
-            "gemini" => ("gemini", "Gemini CLI"),
-            _ => ("claude", "Claude CLI"),
+        let cli = match handoff.target_ai {
+            "chatgpt" => "codex",
+            other => other,
         };
         let request = StartPipelineRequest {
             working_dir: handoff.project.to_string(),
-            goal: handoff.prompt.to_string(),
+            goal: handoff.cli_prompt.to_string(),
             steps: vec![PipelineStepInput { ai: cli.to_string(), instruction: handoff.cli_instruction.to_string() }],
             max_steps: Some(1),
-            step_timeout_sec: None,
+            step_timeout_sec: Some(MAX_STEP_TIMEOUT_SEC),
             auto_approve: Some(handoff.auto_approve),
             project_dir: handoff.project.to_string(),
             task_id: Some(handoff.task_id),
@@ -165,6 +181,8 @@ impl Backend {
         self.pipeline
             .start(request, &handoff.cfg.allowed_roots(), &handoff.cfg.denied_paths)
             .map_err(|(_, reason)| reason)?;
+        let tools = self.pipeline.snapshot().tools;
+        let label = tools.iter().find(|t| t.id == cli).map_or(cli, |t| t.name.as_str());
         Ok(match first_choice {
             true => format!("Đang chạy ngầm {}...", label),
             false => format!("Không mở được App — đã chuyển sang chạy ngầm {}.", label),
