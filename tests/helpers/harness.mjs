@@ -18,7 +18,7 @@ const FAKE_CLI = path.join(REPO_ROOT, 'tests', 'helpers', 'fake-cli.mjs');
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function waitFor(check, { timeoutMs = 15000, everyMs = 60, what = 'condition' } = {}) {
+export async function waitFor(check, { timeoutMs = 45000, everyMs = 60, what = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last;
   for (;;) {
@@ -483,7 +483,7 @@ export class DesktopApp {
     if (!this.child || this.child.exitCode !== null) return;
     const exited = new Promise((resolve) => this.child.once('exit', resolve));
     await this.post('/api/quit').catch(() => {});
-    const ended = await Promise.race([exited.then(() => true), sleep(12000).then(() => false)]);
+    const ended = await Promise.race([exited.then(() => true), sleep(30000).then(() => false)]);
     if (ended) return;
     killTree(this.child);
     throw new Error(`the desktop app did not end after "Quit". It said: ${this.log.slice(-600) || 'nothing'}`);

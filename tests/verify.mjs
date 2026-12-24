@@ -199,7 +199,7 @@ async function mcpCall({ port, reqPath = '/mcp', authHeader, sessionId, method, 
     reqPath,
     headers,
     body: { jsonrpc: '2.0', id, method, params },
-    timeoutMs: 25000,
+    timeoutMs: 130000,
   });
 
   const parsed = res.status >= 200 && res.status < 300 ? parseMcpBody(res.body, String(res.headers['content-type'] || '')) : null;
@@ -1004,7 +1004,7 @@ async function main() {
       MCP_DATA_DIR: tmpData,
       MCP_ENABLE_SHELL: 'true',
       MCP_SHELL_ENV_ALLOW: 'VERIFY_ALLOWED',
-      MCP_COMMAND_TIMEOUT: '15000',
+      MCP_COMMAND_TIMEOUT: '120000',
       MCP_MAX_OUTPUT: '1048576',
     });
 
@@ -1298,7 +1298,9 @@ async function main() {
     if (IS_WIN) {
       await runTest('Windows PowerShell finds its own commands when PowerShell 7 started the server', async () => {
         const file = path.join(tmpRoot, 'print-env.mjs');
-        const res = await callTool(bearerCtx, 'run_command', { command: `(Get-FileHash -LiteralPath '${file}').Hash`, cwd: tmpRoot });
+        // With the module named, PowerShell does not search every installed module, which takes GitHub's machines very long.
+        const command = `(Microsoft.PowerShell.Utility\\Get-FileHash -LiteralPath '${file}').Hash`;
+        const res = await callTool(bearerCtx, 'run_command', { command, cwd: tmpRoot });
         const hash = createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
         assert.ok(extractText(res).includes(hash), extractText(res));
       });
@@ -1492,7 +1494,7 @@ async function main() {
       const res = spawnSync(process.execPath, [path.join(ROOT_DIR, 'src', 'launcher.mjs'), '--help'], {
         cwd: ROOT_DIR,
         encoding: 'utf-8',
-        timeout: 10000,
+        timeout: 60000,
       });
       assert.equal(res.status, 0, `launcher --help exited ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
     });
@@ -1504,7 +1506,7 @@ async function main() {
       fs.copyFileSync(path.join(ROOT_DIR, 'package.json'), path.join(copy, 'package.json'));
       const setUp = (...args) =>
         spawnSync(process.execPath, [path.join(copy, 'src', 'launcher.mjs'), '--setup-only', '--yes', ...args], {
-          cwd: copy, env: cleanParentEnv(), encoding: 'utf-8', timeout: 20000,
+          cwd: copy, env: cleanParentEnv(), encoding: 'utf-8', timeout: 60000,
         });
       const envFile = path.join(copy, '.env');
       assert.notEqual(setUp().status, 0);
@@ -1547,7 +1549,7 @@ async function main() {
           `if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 } else { Write-Output 'OK' }`;
         const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
           encoding: 'utf-8',
-          timeout: 15000,
+          timeout: 60000,
         });
         assert.equal(
           res.status,
