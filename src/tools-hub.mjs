@@ -14,6 +14,15 @@ const PROJECT_DIR = z
   .optional()
   .describe('Full path of the project folder. Defaults to the project open in the desktop app.');
 
+/** The folder itself: links and Windows short names ("NGUYEN~1") resolved, as the desktop app stores it. */
+function realDir(dir) {
+  try {
+    return cleanProjectDir(fs.realpathSync.native(dir));
+  } catch {
+    return cleanProjectDir(dir); // It does not exist here; compare it as written.
+  }
+}
+
 /**
  * Decide which project a call is about. History follows folder access: a project whose folder this
  * server may not open is refused, so one project's notes never reach another project's AI.
@@ -21,23 +30,18 @@ const PROJECT_DIR = z
 export function resolveProject(requested, { activeProject, allowedRoots }) {
   const wanted = cleanProjectDir(requested);
   if (!wanted) {
-    const only = activeProject || (allowedRoots.length === 1 ? allowedRoots[0] : '');
-    if (only) return only;
+    if (activeProject) return activeProject;
+    if (allowedRoots.length === 1) return realDir(allowedRoots[0]);
     throw Object.assign(new Error('No project is open. Pass projectDir with the full path of the project folder.'), {
       code: 'PROJECT_REQUIRED',
     });
   }
 
-  let real = wanted;
-  try {
-    real = cleanProjectDir(fs.realpathSync.native(wanted));
-  } catch {
-    // The folder does not exist here; compare the path as written.
-  }
+  const real = realDir(wanted);
   // Vietnamese folder names can arrive composed or decomposed; both mean the same folder.
   const inside = (child, parent) =>
     isSameOrInside(child, parent) || isSameOrInside(child.normalize('NFC'), parent.normalize('NFC'));
-  const reachable = (root) => inside(wanted, root) || inside(real, root);
+  const reachable = (root) => inside(wanted, root) || inside(real, root) || inside(real, realDir(root));
 
   if (activeProject && reachable(activeProject)) return activeProject;
   if (allowedRoots.some(reachable)) return real;

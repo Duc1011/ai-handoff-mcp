@@ -442,7 +442,8 @@ export class DesktopApp {
     });
   }
 
-  async mcpStdio({ env = {}, args = [] } = {}) {
+  /** `launch` ({ command, args, cwd }) replaces the usual way to start the server. */
+  async mcpStdio({ env = {}, args = [], launch } = {}) {
     const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
     const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
     const client = new Client({ name: 'e2e-stdio', version: '1.0.0' });
@@ -450,6 +451,7 @@ export class DesktopApp {
       new StdioClientTransport({
         command: process.execPath,
         args: [path.join(this.dir, 'src', 'server.mjs'), '--stdio', '--env-file', this.envFile, ...args],
+        ...launch,
         env: this.ws.childEnv(env),
         stderr: 'ignore',
       }),

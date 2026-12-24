@@ -162,13 +162,18 @@ fn run_window(start_minimized: bool) -> Result<(), String> {
     let (open_id, toggle_id, quit_id) = (item_open.id().clone(), item_toggle.id().clone(), item_quit.id().clone());
     let _ = tray_menu.append_items(&[&item_open, &item_toggle, &PredefinedMenuItem::separator(), &item_quit]);
 
-    let _tray_icon = TrayIconBuilder::new()
+    let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("AI Handoff MCP")
         .with_icon(icon::load_tray_icon().ok_or("Không đọc được biểu tượng khay hệ thống")?)
         .with_menu_on_left_click(false)
-        .build()
-        .map_err(|e| format!("Không tạo được biểu tượng khay hệ thống: {}", e))?;
+        .build();
+    // Windows refuses the icon while there is no taskbar, for example when Explorer is restarting.
+    // The app then works without it, but must stay reachable through its window.
+    if let Err(e) = &tray_icon {
+        backend.log(&format!("Không tạo được biểu tượng khay hệ thống ({}). Đóng cửa sổ sẽ chỉ thu nhỏ app.", e));
+        window.set_visible(true);
+    }
 
     // Forward tray events into the window's event loop.
     let menu_proxy = proxy.clone();
@@ -195,8 +200,12 @@ fn run_window(start_minimized: bool) -> Result<(), String> {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                // Minimize to System Tray instead of killing the server
-                window.set_visible(false);
+                // The server keeps running; the tray icon brings the window back.
+                if tray_icon.is_ok() {
+                    window.set_visible(false);
+                } else {
+                    window.set_minimized(true);
+                }
             }
             Event::UserEvent(user_event) => match user_event {
                 AppEvent::ShowWindow | AppEvent::FocusWindow => {

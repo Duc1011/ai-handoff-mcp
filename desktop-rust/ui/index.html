@@ -1929,7 +1929,7 @@
 
         <div class="sub-card">
           <div class="sub-card-head">
-            <h3 class="sub-card-title">Cấu hình JSON dán 1 lần</h3>
+            <h3 class="sub-card-title">Cấu hình cho từng ứng dụng, dán 1 lần</h3>
             <span class="muted-text">URL cố định, không bao giờ đổi</span>
           </div>
           <div id="guidesContainer"></div>
@@ -3027,64 +3027,79 @@
     }
   }
 
+  /** What to paste where. Every app has its own format, and a wrong one is ignored without a message. */
+  function connectionGuides(localUrl, key) {
+    var headers = { Authorization: 'Bearer ' + key };
+    var json = function (server, root) {
+      var config = {};
+      config[root || 'mcpServers'] = { 'ai-handoff': server };
+      return JSON.stringify(config, null, 2);
+    };
+    var keepRest = 'Nếu file đã có nội dung, giữ lại phần đó và chỉ thêm mục này.';
+    return [
+      {
+        title: 'Claude Desktop', badge: 'stdio',
+        steps: [
+          'Trong Claude Desktop, mở Settings → Developer → Edit Config.',
+          'Dán cấu hình vào claude_desktop_config.json. ' + keepRest + ' File này chỉ nhận server chạy bằng lệnh, không nhận URL.',
+          'Thoát hẳn Claude Desktop rồi mở lại.'
+        ],
+        text: json({ command: 'node', args: [state.serverFile, '--stdio', '--env-file', state.envFile] })
+      },
+      {
+        title: 'ChatGPT / Codex', badge: 'TOML',
+        steps: [
+          'Thêm vào file .codex\\config.toml trong thư mục người dùng. ChatGPT desktop, Codex CLI và tiện ích IDE dùng chung file này.',
+          'Khởi động lại ứng dụng.'
+        ],
+        text: '[mcp_servers.ai-handoff]\nurl = "' + localUrl + '"\nhttp_headers = { Authorization = "' + headers.Authorization + '" }'
+      },
+      {
+        title: 'Gemini CLI', badge: 'JSON',
+        steps: ['Dán vào file .gemini\\settings.json trong thư mục người dùng. ' + keepRest, 'Khởi động lại Gemini CLI.'],
+        text: json({ httpUrl: localUrl, headers: headers })
+      },
+      {
+        title: 'Antigravity', badge: 'JSON',
+        steps: [
+          'Ở khung agent, mở … → MCP Servers → Manage MCP Servers → View raw config.',
+          'Dán vào mcp_config.json rồi làm mới danh sách. ' + keepRest
+        ],
+        text: json({ serverUrl: localUrl, headers: headers })
+      },
+      {
+        title: 'Cursor', badge: 'JSON',
+        steps: ['Dán vào .cursor\\mcp.json trong dự án hoặc trong thư mục người dùng. ' + keepRest],
+        text: json({ url: localUrl, headers: headers })
+      },
+      {
+        title: 'VS Code', badge: 'JSON',
+        steps: ['Dán vào .vscode\\mcp.json trong dự án. ' + keepRest],
+        text: json({ type: 'http', url: localUrl, headers: headers }, 'servers')
+      }
+    ];
+  }
+
   function renderGuides(localUrl) {
     var container = el('guidesContainer');
     var apiKey = (state && state.config && state.config.apiKey) ? state.config.apiKey : '<MCP_API_KEY>';
-    var displayKey = showKeys ? apiKey : maskSecret(apiKey);
+    var shown = connectionGuides(localUrl, showKeys ? apiKey : maskSecret(apiKey));
+    var copied = connectionGuides(localUrl, apiKey);
 
-    var mcpServersObj = function (k) {
-      return JSON.stringify({
-        mcpServers: {
-          'ai-handoff': {
-            url: localUrl,
-            headers: { Authorization: 'Bearer ' + k }
-          }
-        }
-      }, null, 2);
-    };
-    var vscodeObj = function (k) {
-      return JSON.stringify({
-        servers: {
-          'ai-handoff': {
-            type: 'http',
-            url: localUrl,
-            headers: { Authorization: 'Bearer ' + k }
-          }
-        }
-      }, null, 2);
-    };
+    container.innerHTML = shown.map(function (g, i) {
+      return '<details class="guide-card"><summary><span>' + escapeHtml(g.title) + '</span><span class="badge">' + escapeHtml(g.badge) + '</span></summary>' +
+        '<div class="guide-body"><ol>' + g.steps.map(function (step) { return '<li>' + escapeHtml(step) + '</li>'; }).join('') + '</ol>' +
+        '<div class="code-snippet">' + escapeHtml(g.text) + '</div>' +
+        '<div class="btn-row spacer-top-sm"><button type="button" class="btn btn-xs" data-copy-guide="' + i + '">Sao chép cấu hình</button></div>' +
+        '</div></details>';
+    }).join('');
 
-    var guides = [
-      { id: 'claude-desktop', title: 'Claude Desktop', badge: 'JSON', steps: ['Mở Settings → Developer → Edit Config (claude_desktop_config.json).', 'Dán đoạn cấu hình cố định bên dưới và khởi động lại Claude Desktop.'], disp: mcpServersObj(displayKey), copy: mcpServersObj(apiKey) },
-      { id: 'cursor', title: 'Cursor', badge: 'JSON', steps: ['Dán vào .cursor/mcp.json (hoặc Settings → MCP → Add new global MCP server).'], disp: mcpServersObj(displayKey), copy: mcpServersObj(apiKey) },
-      { id: 'vscode', title: 'VS Code', badge: 'JSON', steps: ['Dán vào .vscode/mcp.json trong dự án hoặc User Settings.'], disp: vscodeObj(displayKey), copy: vscodeObj(apiKey) },
-      { id: 'antigravity', title: 'Antigravity', badge: 'JSON', steps: ['Dán vào mcp_config.json của Antigravity và làm mới danh sách MCP.'], disp: mcpServersObj(displayKey), copy: mcpServersObj(apiKey) }
-    ];
-
-    var html = '';
-    for (var i = 0; i < guides.length; i++) {
-      var g = guides[i];
-      html += '<details class="guide-card"><summary><span>' + escapeHtml(g.title) + '</span><span class="badge">' + escapeHtml(g.badge) + '</span></summary>';
-      html += '<div class="guide-body"><ol>';
-      for (var s = 0; s < g.steps.length; s++) html += '<li>' + escapeHtml(g.steps[s]) + '</li>';
-      html += '</ol><div class="code-snippet">' + escapeHtml(g.disp) + '</div>';
-      html += '<div class="btn-row spacer-top-sm"><button type="button" class="btn btn-xs" data-copy-guide="' + escapeHtml(g.id) + '">Sao chép JSON</button></div>';
-      html += '</div></details>';
-    }
-    container.innerHTML = html;
-
-    var btns = container.querySelectorAll('[data-copy-guide]');
-    for (var b = 0; b < btns.length; b++) {
-      btns[b].addEventListener('click', function () {
-        var gid = this.getAttribute('data-copy-guide');
-        for (var k = 0; k < guides.length; k++) {
-          if (guides[k].id === gid) {
-            copyText(guides[k].copy, 'JSON cấu hình ' + guides[k].title);
-            break;
-          }
-        }
+    [].forEach.call(container.querySelectorAll('[data-copy-guide]'), function (btn) {
+      btn.addEventListener('click', function () {
+        var g = copied[Number(btn.getAttribute('data-copy-guide'))];
+        copyText(g.text, 'cấu hình ' + g.title);
       });
-    }
+    });
   }
 
   function setSettingsDirty(dirty) {
@@ -3763,7 +3778,7 @@
   function openRegenKeysModal() {
     openModal({
       title: 'Đổi Bearer Key mới?',
-      bodyHtml: '<p>Bearer Key cũ sẽ hết hiệu lực ngay và Local MCP Server sẽ khởi động lại. Bạn sẽ cần cập nhật lại Bearer Key trong file JSON của Claude Desktop / Cursor / VS Code / Antigravity.</p>',
+      bodyHtml: '<p>Bearer Key cũ sẽ hết hiệu lực ngay và Local MCP Server sẽ khởi động lại. Bạn sẽ cần cập nhật Bearer Key mới trong cấu hình của các ứng dụng AI kết nối bằng URL. Claude Desktop kết nối bằng <code>stdio</code> nên không cần đổi.</p>',
       confirmText: 'Đổi khóa ngay',
       confirmClass: 'btn-amber',
       onConfirm: function () {

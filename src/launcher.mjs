@@ -1065,7 +1065,7 @@ function printReadyBox({ port, apiKey, shellEnabled, allowedRoots, denyPaths }) 
   const dashboardUrl = `http://127.0.0.1:${port}/dashboard`;
 
   const lines = [
-    `${C.bold}${C.green}● LOCAL MCP URL (Claude Desktop / Cursor / VS Code / Antigravity)${C.reset}`,
+    `${C.bold}${C.green}● LOCAL MCP URL (ChatGPT / Codex, Gemini CLI, Antigravity, Cursor, VS Code)${C.reset}`,
     `  URL:    ${C.bold}${C.cyan}${localMcpUrl}${C.reset}`,
     `  Header: ${C.white}Authorization: Bearer ${apiKey}${C.reset}`,
     '',

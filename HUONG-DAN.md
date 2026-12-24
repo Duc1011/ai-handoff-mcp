@@ -37,38 +37,11 @@ Mở **`⚙ Cài đặt` → tab `Local MCP`** để xem và sao chép:
 
 > **Bảo mật xác thực:** Server chỉ chấp nhận header `Authorization: Bearer <MCP_API_KEY>` và chỉ nghe trên máy bạn. Cấu hình host khác hoặc tắt xác thực sẽ bị từ chối.
 
-### Claude Desktop (`claude_desktop_config.json`) / Cursor (`.cursor/mcp.json`) / Antigravity (`mcp_config.json`)
+Mỗi ứng dụng dùng một định dạng riêng, nên hãy chép đúng đoạn của ứng dụng đó. Nếu file đã có nội dung, giữ lại phần đó và chỉ thêm mục `ai-handoff`.
 
-```json
-{
-  "mcpServers": {
-    "ai-handoff": {
-      "url": "http://127.0.0.1:8123/mcp",
-      "headers": {
-        "Authorization": "Bearer <MCP_API_KEY>"
-      }
-    }
-  }
-}
-```
+### Claude Desktop
 
-### VS Code (`.vscode/mcp.json`)
-
-```json
-{
-  "servers": {
-    "ai-handoff": {
-      "type": "http",
-      "url": "http://127.0.0.1:8123/mcp",
-      "headers": {
-        "Authorization": "Bearer <MCP_API_KEY>"
-      }
-    }
-  }
-}
-```
-
-### Kết nối qua `stdio` (tùy chọn không cần bật HTTP server)
+Trong Claude Desktop, mở **Settings → Developer → Edit Config**, dán vào `claude_desktop_config.json`, rồi thoát hẳn Claude Desktop và mở lại. File này chỉ nhận server chạy bằng lệnh (`stdio`), không nhận URL.
 
 ```json
 {
@@ -86,7 +59,80 @@ Mở **`⚙ Cài đặt` → tab `Local MCP`** để xem và sao chép:
 }
 ```
 
-Server `stdio` dùng chung lịch sử với app và theo đúng dự án đang mở trong app, không cần khởi động lại khi bạn đổi dự án hoặc đổi quyền.
+### ChatGPT desktop, Codex CLI (`.codex\config.toml` trong thư mục người dùng)
+
+```toml
+[mcp_servers.ai-handoff]
+url = "http://127.0.0.1:8123/mcp"
+http_headers = { Authorization = "Bearer <MCP_API_KEY>" }
+```
+
+### Gemini CLI (`.gemini\settings.json` trong thư mục người dùng)
+
+```json
+{
+  "mcpServers": {
+    "ai-handoff": {
+      "httpUrl": "http://127.0.0.1:8123/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_API_KEY>"
+      }
+    }
+  }
+}
+```
+
+### Antigravity (`mcp_config.json`)
+
+Ở khung agent, mở **… → MCP Servers → Manage MCP Servers → View raw config**.
+
+```json
+{
+  "mcpServers": {
+    "ai-handoff": {
+      "serverUrl": "http://127.0.0.1:8123/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_API_KEY>"
+      }
+    }
+  }
+}
+```
+
+### Cursor (`.cursor\mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "ai-handoff": {
+      "url": "http://127.0.0.1:8123/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_API_KEY>"
+      }
+    }
+  }
+}
+```
+
+### VS Code (`.vscode\mcp.json`)
+
+```json
+{
+  "servers": {
+    "ai-handoff": {
+      "type": "http",
+      "url": "http://127.0.0.1:8123/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_API_KEY>"
+      }
+    }
+  }
+}
+```
+
+### Khi nào dùng `stdio`
+
+Ứng dụng nào chạy được server bằng lệnh đều dùng được đoạn của Claude Desktop ở trên, kể cả khi app AI Handoff không mở. Server `stdio` dùng chung lịch sử với app và theo đúng dự án đang mở trong app, không cần khởi động lại khi bạn đổi dự án hoặc đổi quyền.
 
 ---
 
@@ -137,7 +183,7 @@ Bấm **`📜 Audit Log`** ngay trên thanh trên cùng để mở ngăn kéo ri
 
 - **Khởi động cùng Windows (chạy ngầm):** tắt cho tới khi bạn bật. Khi bật, app đăng ký `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AIHandoffMCP` với tham số `--minimized`. Nếu bạn dời thư mục app, hãy bật lại ở chỗ mới.
 - **Tự bật Local MCP khi mở app:** tự khởi chạy server ngay khi đã có thư mục dự án hợp lệ.
-- **Tab `Local MCP`:** bật/dừng/khởi động lại server, mở Dashboard, đổi Bearer Key, sao chép JSON dán 1 lần.
+- **Tab `Local MCP`:** bật/dừng/khởi động lại server, mở Dashboard, đổi Bearer Key, sao chép cấu hình cho từng ứng dụng AI.
 - **Tab `Bảo mật & Thư mục`:**
   - Thư mục cấp thêm quyền, quyền Shell và mức chi tiết của Audit Log có hiệu lực ngay.
   - Đường dẫn bị khóa, `PORT`, `MCP_COMMAND_TIMEOUT` và `MCP_MAX_OUTPUT` có hiệu lực sau khi bấm **Lưu cấu hình**. Riêng cổng mới cần khởi động lại Local MCP.
@@ -191,6 +237,7 @@ Bạn cũng có thể mở `http://127.0.0.1:8123/dashboard` rồi nhập Bearer
 | **AI báo `PROJECT_NOT_OPEN`** | AI đang hỏi về một dự án khác. Mở dự án đó trong app trước. |
 | **AI báo `TASK_UNASSIGNED`** | Task có từ v1.0.0 và chưa rõ thuộc dự án nào. Bấm **Xem và gán** trong app. |
 | **AI báo “Shell commands are disabled”** | Quyền Shell đang tắt. Xem lưu ý ở mục 5 trước khi bật. |
+| **Claude Desktop không thấy công cụ của `ai-handoff`** | Mẫu cấu hình bằng URL của v1.0.0 bị Claude Desktop bỏ qua. Dán lại đoạn ở mục 2, thoát hẳn Claude Desktop rồi mở lại. |
 | **App hoặc CLI vừa cài chưa hiện** | Bấm **`🔄 Quét lại App & CLI`** trong `⚙ Cài đặt`. |
 
 Nâng cấp từ v1.0.0: xem [README](./README.md#nâng-cấp-từ-v100).

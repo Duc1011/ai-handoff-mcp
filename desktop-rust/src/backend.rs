@@ -161,6 +161,8 @@ struct StatePayload {
     logs: LogsPayload,
     detected_sensitive: Vec<DetectedSensitive>,
     env_file: String,
+    /// For AI apps that start the server themselves (`stdio`).
+    server_file: String,
     data_dir: String,
 }
 
@@ -259,7 +261,7 @@ impl Backend {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn log(&self, message: &str) {
+    pub fn log(&self, message: &str) {
         self.lock().server_logs.push(message);
     }
 
@@ -675,6 +677,7 @@ impl Backend {
             logs: LogsPayload { server: st.server_logs.lines.iter().cloned().collect() },
             detected_sensitive,
             env_file: self.env_file.to_string_lossy().to_string(),
+            server_file: self.server_file.to_string_lossy().to_string(),
             data_dir: self.data_dir.to_string_lossy().to_string(),
         })
     }

@@ -7,23 +7,6 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_GREP_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_EXCLUDES = ['node_modules', '.git'];
 
-function normalizeCompare(p) {
-  const resolved = path.resolve(p);
-  return IS_WIN ? resolved.toLowerCase() : resolved;
-}
-
-function isSameOrParentOfRoot(candidateResolved, allowedRoots) {
-  const cand = normalizeCompare(candidateResolved);
-  const sep = IS_WIN ? '\\' : '/';
-  for (const root of allowedRoots || []) {
-    const r = normalizeCompare(root);
-    if (cand === r) return true;
-    const candPrefix = cand.endsWith(sep) ? cand : cand + sep;
-    if (r.startsWith(candPrefix)) return true;
-  }
-  return false;
-}
-
 function toTextResult(payload) {
   return {
     content: [
@@ -269,14 +252,38 @@ export function registerFsTools(server, { sandbox, audit, config }) {
 
   function safeResolveChild(childPath) {
     try {
-      const resolved = sandbox.assertAllowedPath(childPath, { mustExist: true });
-      if (sandbox.isPathDenied(resolved) || !sandbox.isPathAllowed(resolved)) {
-        return null;
-      }
-      return resolved;
+      return sandbox.assertAllowedPath(childPath, { mustExist: true });
     } catch {
       return null;
     }
+  }
+
+  async function isLink(inputPath) {
+    return (await fs.lstat(sandbox.asWritten(inputPath))).isSymbolicLink();
+  }
+
+  /** Copies a file or folder without reading or replacing anything blocked. Returns what was left out. */
+  async function copyAllowed(src, dst, overwrite) {
+    const skipped = [];
+    const mayWrite = (target) => {
+      try {
+        return Boolean(sandbox.assertAllowedPath(target));
+      } catch {
+        return false;
+      }
+    };
+    await fs.cp(src, dst, {
+      recursive: true,
+      force: overwrite,
+      errorOnExist: !overwrite,
+      dereference: false,
+      filter: (from, to) => {
+        const allowed = safeResolveChild(from) !== null && mayWrite(to);
+        if (!allowed) skipped.push(from);
+        return allowed;
+      },
+    });
+    return skipped;
   }
 
   function registerTool(name, description, schema, handler) {
@@ -591,7 +598,11 @@ export function registerFsTools(server, { sandbox, audit, config }) {
     },
     async ({ path: inputPath, target, replacement, replaceAll }) => {
       const resolved = sandbox.assertAllowedPath(inputPath, { mustExist: true });
-      const original = await fs.readFile(resolved, 'utf-8');
+      const raw = await fs.readFile(resolved);
+      const original = raw.toString('utf-8');
+      if (!Buffer.from(original, 'utf-8').equals(raw)) {
+        throw Object.assign(new Error(`${resolved} is not UTF-8 text. Patching it would damage its other characters.`), { code: 'NOT_UTF8' });
+      }
       const parts = original.split(target);
       const count = parts.length - 1;
       if (count === 0) {
@@ -619,21 +630,11 @@ export function registerFsTools(server, { sandbox, audit, config }) {
     async ({ path: inputPath }) => {
       const resolved = sandbox.assertAllowedPath(inputPath, { mustExist: true });
       const st = await fs.stat(resolved);
-      let isSymlink = false;
-      try {
-        const rawCandidate = path.isAbsolute(inputPath)
-          ? path.resolve(inputPath)
-          : path.resolve(sandbox.allowedRoots[0], inputPath);
-        const lst = await fs.lstat(rawCandidate);
-        isSymlink = lst.isSymbolicLink();
-      } catch {
-        // Ignore if inputPath used ~ or differed from resolved
-      }
       return toTextResult({
         path: resolved,
         name: path.basename(resolved),
         type: statType(st),
-        isSymlink,
+        isSymlink: await isLink(inputPath),
         size: st.size,
         mode: st.mode,
         permissions: formatPermissions(st.mode),
@@ -688,14 +689,8 @@ export function registerFsTools(server, { sandbox, audit, config }) {
       }
 
       await fs.mkdir(path.dirname(dst), { recursive: true });
-      await fs.cp(src, dst, {
-        recursive: true,
-        force: overwrite,
-        errorOnExist: !overwrite,
-        dereference: false,
-        filter: (entryPath) => safeResolveChild(entryPath) !== null,
-      });
-      return toTextResult({ source: src, destination: dst, overwrite, copied: true });
+      const skipped = await copyAllowed(src, dst, overwrite);
+      return toTextResult({ source: src, destination: dst, overwrite, copied: true, ...(skipped.length > 0 && { skipped }) });
     }
   );
 
@@ -712,47 +707,52 @@ export function registerFsTools(server, { sandbox, audit, config }) {
       const src = sandbox.assertAllowedPath(source, { mustExist: true });
       const dst = sandbox.assertAllowedPath(destination, { mustExist: false });
 
-      if (isSameOrParentOfRoot(src, sandbox.allowedRoots)) {
+      if (sandbox.containsRoot(src)) {
         throw Object.assign(new Error(`Refusing to move allowed root or its ancestor: ${src}`), { code: 'PATH_PROTECTED' });
       }
       if (sandbox.containsDenied(src) || sandbox.containsDenied(dst)) {
         throw Object.assign(new Error(`Refusing to move a folder that contains a blocked path: ${src}`), { code: 'PATH_DENIED' });
       }
-
-      let dstExists = false;
-      try {
-        await fs.access(dst);
-        dstExists = true;
-      } catch {
-        dstExists = false;
+      if (await isLink(source)) {
+        throw Object.assign(new Error(`${source} is a link to ${src}. Move that path instead if you mean the real item.`), { code: 'IS_LINK' });
       }
-      if (dstExists && !overwrite) {
+      // The same item twice: on Windows, a rename that changes only upper and lower case.
+      const sameItem = sandbox.contains(src, dst) && sandbox.contains(dst, src);
+      if (!sameItem && (sandbox.contains(src, dst) || sandbox.contains(dst, src) || sandbox.containsRoot(dst))) {
+        throw Object.assign(
+          new Error(`Refusing to move ${src} to ${dst}: one of them lies inside the other, or the destination holds a project folder.`),
+          { code: 'PATH_PROTECTED' }
+        );
+      }
+
+      const existing = sameItem ? null : await fs.stat(dst).catch(() => null);
+      if (existing && !overwrite) {
         throw Object.assign(new Error(`Destination already exists: ${dst}`), { code: 'EEXIST' });
+      }
+      if (existing?.isDirectory()) {
+        // Only an empty folder is replaced: nothing is deleted that the caller did not name.
+        if ((await fs.readdir(dst)).length > 0) {
+          const inside = path.join(dst, path.basename(src));
+          throw Object.assign(
+            new Error(`${dst} is a folder with content. To move into it, use the destination ${inside}. To replace it, delete it first.`),
+            { code: 'ENOTEMPTY' }
+          );
+        }
+        await fs.rmdir(dst);
+      } else if (existing && (await fs.stat(src)).isDirectory()) {
+        await fs.rm(dst);
       }
 
       await fs.mkdir(path.dirname(dst), { recursive: true });
       try {
-        if (dstExists && overwrite) {
-          const dstStat = await fs.stat(dst);
-          const srcStat = await fs.stat(src);
-          if (dstStat.isDirectory() || srcStat.isDirectory()) {
-            await fs.rm(dst, { recursive: true, force: true });
-          }
-        }
         await fs.rename(src, dst);
       } catch (err) {
-        if (err && err.code === 'EXDEV') {
-          await fs.cp(src, dst, {
-            recursive: true,
-            force: overwrite,
-            errorOnExist: !overwrite,
-            dereference: false,
-            filter: (entryPath) => safeResolveChild(entryPath) !== null,
-          });
-          await fs.rm(src, { recursive: true, force: false });
-        } else {
-          throw err;
+        if (err?.code !== 'EXDEV') throw err;
+        const skipped = await copyAllowed(src, dst, overwrite);
+        if (skipped.length > 0) {
+          throw Object.assign(new Error(`Copied to ${dst}, but the original was kept because these could not be moved: ${skipped.join(', ')}`), { code: 'MOVE_INCOMPLETE' });
         }
+        await fs.rm(src, { recursive: true, force: false });
       }
       return toTextResult({ source: src, destination: dst, overwrite, moved: true });
     }
@@ -768,7 +768,14 @@ export function registerFsTools(server, { sandbox, audit, config }) {
     },
     async ({ path: inputPath, recursive }) => {
       const resolved = sandbox.assertAllowedPath(inputPath, { mustExist: true });
-      if (isSameOrParentOfRoot(resolved, sandbox.allowedRoots)) {
+      if (await isLink(inputPath)) {
+        // Only the link goes, not the file or folder it points to.
+        const link = sandbox.asWritten(inputPath);
+        sandbox.assertAllowedPath(path.dirname(link));
+        await fs.unlink(link);
+        return toTextResult({ path: link, wasLinkTo: resolved, deleted: true });
+      }
+      if (sandbox.containsRoot(resolved)) {
         throw Object.assign(
           new Error(`Refusing to delete allowed root or its ancestor: ${resolved}`),
           { code: 'ROOT_DELETE_FORBIDDEN' }

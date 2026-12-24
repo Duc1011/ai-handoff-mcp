@@ -29,7 +29,7 @@ Server chỉ nghe trên máy bạn (`http://127.0.0.1:8123/mcp`). Lịch sử b�
 1. Tải `AI-Handoff-MCP-v<phiên bản>-win-x64.zip` từ mục [Releases](https://github.com/Duc1011/ai-handoff-mcp/releases), kèm `SHA256SUMS.txt` để đối chiếu.
 2. Giải nén vào một thư mục cố định, ví dụ `C:\ai-handoff-mcp`.
 3. Chạy `AI-Handoff-MCP.exe` và chọn thư mục dự án. App tự tạo cấu hình và bật Local MCP Server.
-4. Mở **Cài đặt → Local MCP** để chép đoạn JSON cấu hình vào Claude Desktop, Cursor, VS Code hoặc Antigravity.
+4. Mở **Cài đặt → Local MCP** để chép cấu hình cho Claude Desktop, ChatGPT / Codex, Gemini CLI, Antigravity, Cursor hoặc VS Code. Mỗi ứng dụng dùng một định dạng riêng.
 
 **Yêu cầu**: Windows 10/11 (x64), WebView2 Runtime (có sẵn trên Windows 11), Node.js `>= 20.12.0` trong `PATH`.
 
@@ -55,8 +55,8 @@ Muốn quay lại v1.0.0, hãy chép các bản sao lưu trên về chỗ cũ tr
 
 **Các tool đọc / ghi file** (17 tool) bị giới hạn trong dự án đang mở và các thư mục bạn cấp thêm:
 
-- Đường dẫn được chuẩn hóa về vị trí thật trước khi kiểm tra, kể cả symlink và junction.
-- File `.env`, thư mục `data` của app và các đường dẫn trong `MCP_DENY_PATHS` luôn bị chặn, kể cả khi nằm trong dự án.
+- Đường dẫn được chuẩn hóa về vị trí thật trước khi kiểm tra, kể cả symlink, junction và tên ngắn của Windows (`ENV~1`). Dạng `tên-file::$DATA` bị từ chối.
+- File `.env`, thư mục `data` của app và các đường dẫn trong `MCP_DENY_PATHS` luôn bị chặn, kể cả khi nằm trong dự án. `copy` bỏ qua các mục bị chặn, `move` và `delete` từ chối thư mục chứa chúng.
 - Đổi dự án là mất quyền ở dự án cũ, có hiệu lực ngay với cả client đang kết nối.
 
 **Tool chạy lệnh** (`run_command`) thì **không** bị giới hạn như vậy:

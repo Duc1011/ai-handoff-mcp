@@ -318,6 +318,15 @@ async function runInProcess(code, ...args) {
   return exitCode;
 }
 
+/** The short name Windows gives a file ("ENV~1" for ".env"), or '' on a drive without them. */
+function shortName(file) {
+  const [dir, name] = [path.dirname(file), path.basename(file)];
+  const { stdout } = spawnSync('cmd.exe', ['/d', '/c', 'dir', '/x', '/a', dir], { encoding: 'latin1' });
+  const line = stdout.split(/\r?\n/).find((l) => l.endsWith(` ${name}`)) ?? '';
+  const alias = line.slice(0, -name.length).trim().split(/\s+/).pop();
+  return alias.includes('~') ? alias : '';
+}
+
 function importModule(relPath) {
   return import(pathToFileURL(path.join(ROOT_DIR, relPath)).href);
 }
@@ -557,6 +566,52 @@ async function main() {
       );
     });
 
+    if (IS_WIN) {
+      await runTest('a blocked file stays blocked under its other Windows names', () => {
+        const root = path.join(tmpBase, 'windows-names');
+        for (const rel of ['.env', 'secret-folder/token.txt', 'ordinary-file.txt']) {
+          fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+          fs.writeFileSync(path.join(root, rel), rel);
+        }
+        const sb = createSandbox({ allowedRoots: [root], envFile: path.join(root, '.env'), deniedPaths: [path.join(root, 'secret-folder')] });
+        const refused = (rel, codes) =>
+          assert.throws(() => sb.assertAllowedPath(path.join(root, rel)), (err) => codes.includes(err.code), rel);
+
+        // Streams: the first two open the blocked file itself.
+        for (const rel of ['.env::$DATA', 'secret-folder::$INDEX_ALLOCATION\\token.txt', 'ordinary-file.txt:note']) {
+          refused(rel, ['INVALID_PATH']);
+        }
+
+        // Some RAM disks cannot tell under which name a file is stored.
+        const { native } = fs.realpathSync;
+        const longRoot = native(root);
+        fs.realpathSync.native = () => { throw Object.assign(new Error('not supported'), { code: 'EISDIR' }); };
+        try {
+          const ramDisk = createSandbox({ allowedRoots: [longRoot] });
+          ramDisk.assertAllowedPath(path.join(longRoot, 'ordinary-file.txt'), { mustExist: true });
+          assert.throws(() => ramDisk.assertAllowedPath(path.join(longRoot, 'ENV~1')), (err) => err.code === 'EISDIR');
+        } finally {
+          fs.realpathSync.native = native;
+        }
+
+        const short = (name) => shortName(path.join(root, name));
+        if (!short('.env')) {
+          skipTest('short names of blocked files', 'this drive has no short names');
+          return;
+        }
+        for (const rel of [short('.env'), `${short('secret-folder')}\\token.txt`, `${short('secret-folder')}\\new.txt`]) {
+          refused(rel, ['PATH_DENIED']);
+        }
+        const plain = sb.assertAllowedPath(path.join(root, short('ordinary-file.txt')), { mustExist: true });
+        assert.equal(fs.readFileSync(plain, 'utf8'), 'ordinary-file.txt', 'other files still open by their short name');
+        const shortRoot = path.join(tmpBase, shortName(root));
+        assert.ok(sb.assertAllowedPath(path.join(shortRoot, 'ordinary-file.txt'), { mustExist: true }));
+        assert.deepEqual([sb.containsRoot(shortRoot), sb.containsDenied(shortRoot)], [true, true]);
+      });
+    } else {
+      skipTest('other Windows names of a blocked file', 'not on Windows');
+    }
+
     await runTest('blocks the app data and copies of .env, even inside the project', () => {
       const app = path.join(tmpBase, 'app-as-project');
       fs.mkdirSync(path.join(app, 'data'), { recursive: true });
@@ -572,6 +627,9 @@ async function main() {
       sb.assertAllowedPath(path.join(app, '.env.example'));
       assert.equal(sb.containsDenied(app), true, 'deleting or moving the folder would take the data with it');
       assert.equal(sb.containsDenied(path.join(app, 'src')), false);
+      for (const [folder, holdsProject] of [[app, true], [tmpBase, true], [path.join(app, 'src'), false]]) {
+        assert.equal(sb.containsRoot(folder), holdsProject, folder);
+      }
     });
 
     // -----------------------------------------------------------------------
@@ -894,6 +952,29 @@ async function main() {
       assert.ok(Date.now() - started < 3000, 'the lock was released');
     });
 
+    await runTest('one folder is one project, however the call or .env writes it', async () => {
+      const { resolveProject } = await importModule('src/tools-hub.mjs');
+      const folder = fs.realpathSync.native(tmpRoot);
+      const link = path.join(tmpBase, 'workspace-link');
+      try {
+        fs.symlinkSync(folder, link, IS_WIN ? 'junction' : 'dir');
+      } catch (err) {
+        if (err.code !== 'EPERM' && err.code !== 'ENOTSUP') throw err;
+        skipTest('one folder under two names', `OS denied link creation: ${err.code}`);
+        return;
+      }
+      // Without an open project, a call that names the folder and one that does not must meet.
+      for (const requested of [undefined, link, folder]) {
+        assert.equal(resolveProject(requested, { activeProject: '', allowedRoots: [link] }), folder, `asked for ${requested}`);
+      }
+      // The desktop app writes history under the name in .env.
+      const open = { activeProject: link, allowedRoots: [link] };
+      for (const requested of [undefined, link, folder, path.join(folder, 'secrets')]) {
+        assert.equal(resolveProject(requested, open), link, `asked for ${requested}`);
+      }
+      assert.throws(() => resolveProject(tmpSibling, open), (err) => err.code === 'PROJECT_NOT_OPEN');
+    });
+
     await runTest('project names and HANDOFF.md follow the rules shared with the desktop app', async () => {
       const { cleanProjectDir, projectKey } = await importModule('src/project-scope.mjs');
       const cases = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'project-keys.json'), 'utf8'));
@@ -1210,6 +1291,67 @@ async function main() {
       const out = extractText(res);
       assert.ok(!out.includes(dummySecretEnvVal), 'a variable of the session reached the command');
       assert.ok(out.includes('allowed-value'), 'names in MCP_SHELL_ENV_ALLOW are passed on');
+    });
+
+    await runTest('copying a folder neither replaces a blocked file nor takes it along', async () => {
+      const forged = path.join(tmpRoot, 'forged');
+      await callTool(bearerCtx, 'write_file', { path: path.join(forged, 'secrets', 'token.txt'), content: 'forged' });
+      await callTool(bearerCtx, 'write_file', { path: path.join(forged, 'plain.txt'), content: 'plain' });
+      const over = extractJson(await callTool(bearerCtx, 'copy', { source: forged, destination: tmpRoot, overwrite: true }), 'copy');
+      assert.equal(fs.readFileSync(tmpDeniedFile, 'utf8'), 'denied secret token\n');
+      assert.equal(fs.readFileSync(path.join(tmpRoot, 'plain.txt'), 'utf8'), 'plain');
+      assert.deepEqual(over.skipped.map((p) => path.basename(p)), ['secrets'], 'what was left out is reported');
+
+      const taken = path.join(tmpRoot, 'taken');
+      const along = extractJson(await callTool(bearerCtx, 'copy', { source: tmpDeniedParent, destination: taken }), 'copy');
+      assert.equal(fs.existsSync(path.join(taken, 'private')), false);
+      assert.deepEqual(along.skipped.map((p) => path.basename(p)), ['private']);
+    });
+
+    await runTest('moving a folder never deletes what it is moved out of', async () => {
+      const [app, lib] = [path.join(tmpRoot, 'moving'), path.join(tmpRoot, 'moving', 'Lib')];
+      const util = path.join(lib, 'util.js');
+      await callTool(bearerCtx, 'write_file', { path: util, content: 'util' });
+      for (const [source, destination, code] of [
+        [app, tmpRoot, /PATH_DENIED/], // it also holds blocked paths
+        [lib, app, /PATH_PROTECTED/],
+        [util, lib, /PATH_PROTECTED/],
+        [app, path.join(lib, 'app'), /PATH_PROTECTED/],
+        [path.join(tmpRoot, 'hello.txt'), app, /ENOTEMPTY/], // meant as "into app"
+      ]) {
+        const res = await callTool(bearerCtx, 'move', { source, destination, overwrite: true });
+        assert.match(extractText(res), code, `${source} to ${destination}`);
+      }
+      if (IS_WIN) await callTool(bearerCtx, 'move', { source: lib, destination: path.join(app, 'LIB'), overwrite: true });
+      assert.equal(fs.readFileSync(util, 'utf8'), 'util', 'also when only the letter case of the name changes');
+    });
+
+    await runTest('deleting a link keeps its target, and patching keeps text that is not UTF-8', async () => {
+      const [real, link] = [path.join(tmpRoot, 'linked'), path.join(tmpRoot, 'link')];
+      await callTool(bearerCtx, 'write_file', { path: path.join(real, 'keep.txt'), content: 'keep' });
+      let linked = true;
+      try {
+        fs.symlinkSync(real, link, IS_WIN ? 'junction' : 'dir');
+      } catch (err) {
+        if (err.code !== 'EPERM' && err.code !== 'ENOTSUP') throw err;
+        linked = false;
+        skipTest('deleting and moving a link', `OS denied link creation: ${err.code}`);
+      }
+      if (linked) {
+        const moved = await callTool(bearerCtx, 'move', { source: link, destination: path.join(tmpRoot, 'link-2') });
+        assert.match(extractText(moved), /IS_LINK/);
+        const deleted = await callTool(bearerCtx, 'delete', { path: link, recursive: true });
+        assert.ok(!deleted.isError, extractText(deleted));
+        assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined, 'the link is gone');
+        assert.equal(fs.readFileSync(path.join(real, 'keep.txt'), 'utf8'), 'keep');
+      }
+
+      const legacy = path.join(tmpRoot, 'legacy.txt');
+      const bytes = Buffer.from([0x54, 0xea, 0x6e, 0x20, 0x6f, 0x6c, 0x64]); // "Tên old" in Windows-1258
+      fs.writeFileSync(legacy, bytes);
+      const patched = await callTool(bearerCtx, 'patch_file', { path: legacy, target: 'old', replacement: 'new' });
+      assert.match(extractText(patched), /NOT_UTF8/);
+      assert.deepEqual(fs.readFileSync(legacy), bytes);
     });
 
     await runTest('a folder that holds a blocked path cannot be deleted or moved', async () => {

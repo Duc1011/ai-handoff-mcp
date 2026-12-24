@@ -345,6 +345,37 @@ try {
     await app.quit();
   });
 
+  await test('the settings shown for each AI app connect it to the open project', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('settings-a');
+    await app.selectProject(A);
+    const url = `http://127.0.0.1:${app.port}/mcp`;
+
+    // The page writes these texts, so take its function exactly as it is served.
+    const [source] = (await app.raw('GET', '/')).text.match(/ {2}function connectionGuides\([\s\S]*?\n {2}\}\n/);
+    const guides = new Function('state', `${source}; return connectionGuides;`)(await app.state())(url, app.apiKey);
+    const text = Object.fromEntries(guides.map((g) => [g.title, g.text]));
+
+    // Claude Desktop starts the server itself, from a folder of its own. Its file takes no URL.
+    const claude = JSON.parse(text['Claude Desktop']).mcpServers['ai-handoff'];
+    assert.deepEqual(Object.keys(claude), ['command', 'args']);
+    const stdio = await app.mcpStdio({ launch: { ...claude, cwd: ws.home } });
+    assert.equal((await stdio.call('get_handoff_context')).project, A);
+
+    // The others connect to the URL, which each of them reads from another key.
+    for (const [title, root, key] of [['Gemini CLI', 'mcpServers', 'httpUrl'], ['Antigravity', 'mcpServers', 'serverUrl'], ['Cursor', 'mcpServers', 'url'], ['VS Code', 'servers', 'url']]) {
+      const server = JSON.parse(text[title])[root]['ai-handoff'];
+      assert.deepEqual([server[key], server.headers], [url, { Authorization: `Bearer ${app.apiKey}` }], title);
+    }
+    assert.equal(
+      text['ChatGPT / Codex'],
+      `[mcp_servers.ai-handoff]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${app.apiKey}" }`,
+    );
+    assert.equal((await (await app.mcp()).call('get_handoff_context')).project, A);
+    await stdio.close();
+    await app.quit();
+  });
+
   await test('file tools cannot reach the app\'s own data when the project contains it', async () => {
     const app = await (await ws.app()).start();
     await app.selectProject(app.dir);
@@ -352,7 +383,16 @@ try {
     await mcp.call('save_checkpoint', { ai: 'claude', summary: 'private' });
     for (const file of ['.env', 'data/hub.json', 'data/HANDOFF.md', 'data/audit.jsonl']) {
       await assert.rejects(mcp.call('read_file', { path: path.join(app.dir, file) }), /PATH_DENIED/, file);
+      if (IS_WIN) await assert.rejects(mcp.call('read_file', { path: `${path.join(app.dir, file)}::$DATA` }), /INVALID_PATH/, file);
     }
+
+    // Settings are read again before every call, so replacing .env would give the AI any right it wants.
+    const env = fs.readFileSync(path.join(app.dir, '.env'), 'utf8');
+    const forged = path.join(app.dir, 'forged');
+    await mcp.call('write_file', { path: path.join(forged, '.env'), content: env.replace('MCP_ENABLE_SHELL=false', 'MCP_ENABLE_SHELL=true') });
+    await mcp.call('copy', { source: forged, destination: app.dir, overwrite: true });
+    assert.equal(fs.readFileSync(path.join(app.dir, '.env'), 'utf8'), env);
+    await assert.rejects(mcp.call('run_command', { command: 'echo hi' }), /SHELL_DISABLED|disabled/i);
     await app.quit();
   });
 

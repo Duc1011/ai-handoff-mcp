@@ -6,7 +6,13 @@ All notable changes to **AI Handoff MCP** are documented in this file.
 
 Fixes the five problems found in the review of v1.0.0 and narrows what an AI can reach by default.
 
+### Security
+- **Blocked files could be read under another name on Windows**, such as `.env::$DATA` or the short name `ENV~1`. This covered `.env` and every path in `MCP_DENY_PATHS` that lies inside an allowed folder. v1.0.0 is affected.
+- **Blocked files could be overwritten** by copying a folder over the one that holds them. Blocked entries are now left out of a copy, and `copy` reports them. v1.0.0 is affected.
+
 ### Fixed
+- **File tools no longer delete more than they were asked to.** `move` with `overwrite` deleted the destination folder first, even when that was the project itself or held the item being moved. It now replaces files and empty folders only. `delete` on a link removes the link, not the folder behind it. v1.0.0 is affected.
+- `patch_file` refuses files that are not UTF-8 instead of damaging their accented letters.
 - **Shared history**: the desktop app, the HTTP server and every `stdio` server now read and write one `hub.json`. Each change runs under a cross-process lock on the latest version, so nothing is overwritten and cleared history does not come back.
 - **Folder access**: opening another project removes access to the previous one, also for clients that are already connected. Earlier projects are kept in a recent list that grants nothing.
 - **Project history**: tasks, briefs and notes now belong to a project, like checkpoints. A project without a checkpoint gets `null` instead of another project's checkpoint.
@@ -15,6 +21,9 @@ Fixes the five problems found in the review of v1.0.0 and narrows what an AI can
 - `MCP_DATA_DIR` is respected by the desktop app as well.
 - Folder names that contain a comma or semicolon no longer split in `.env`.
 - CLIs installed below a folder with accented letters, such as a Vietnamese user name, are found.
+- A folder written differently in a call and in `.env`, by its short name or through a link, is one project.
+- The app opens without its tray icon when Windows refuses one, for example while Explorer restarts.
+- The settings shown for Claude Desktop and Antigravity were ignored by those apps. Claude Desktop now gets the `stdio` form, as its file takes no URL, and Antigravity gets `serverUrl`. Settings for ChatGPT / Codex and Gemini CLI were added.
 
 ### Changed
 - **Shell off by default.** Turning it on asks for confirmation and explains that commands run with all rights of the Windows account. Commands receive a short list of environment variables (`MCP_SHELL_ENV_ALLOW` adds more).

@@ -105,6 +105,30 @@ function safeResolveRealPath(targetPath) {
   }
 }
 
+/**
+ * Where a path is stored, once its links are resolved. Windows opens one file under several names, such
+ * as a short name ("ENV~1" for ".env") or a mapped drive, and fs.realpathSync keeps those as written.
+ */
+function locate(resolvedPath) {
+  if (!IS_WIN) return resolvedPath;
+  let existing = resolvedPath;
+  while (true) {
+    try {
+      const stored = fs.realpathSync.native(path.toNamespacedPath(existing));
+      return path.join(stored, path.relative(existing, resolvedPath));
+    } catch (err) {
+      const parent = path.dirname(existing);
+      if ((err?.code === 'ENOENT' || err?.code === 'ENOTDIR') && parent !== existing) {
+        existing = parent;
+        continue;
+      }
+      // Some RAM disks cannot tell. Refuse there what may be a short name.
+      if (/~\d/.test(resolvedPath)) throw err;
+      return resolvedPath;
+    }
+  }
+}
+
 function dedupeResolved(paths) {
   const seen = new Set();
   const out = [];
@@ -116,6 +140,15 @@ function dedupeResolved(paths) {
     }
   }
   return out;
+}
+
+/** A path whose links are resolved, and the name it is stored under where that differs. */
+function namesOf(resolvedPath) {
+  try {
+    return dedupeResolved([resolvedPath, locate(resolvedPath)]);
+  } catch {
+    return [resolvedPath];
+  }
 }
 
 export function createSandbox(config = {}) {
@@ -131,28 +164,29 @@ export function createSandbox(config = {}) {
       .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
       .map((entry) => safeResolveRealPath(expandHome(entry.trim())))
   );
+  const roots = dedupeResolved(allowedRoots.flatMap(namesOf));
 
   if (config.dataDir) {
     rawDenied.push(...DATA_FILES.map((name) => path.join(config.dataDir, name)));
     // Block the whole folder too, unless the user keeps the project itself inside it.
-    const dataDir = safeResolveRealPath(config.dataDir);
-    if (!allowedRoots.some((root) => isSameOrInside(root, dataDir))) rawDenied.push(dataDir);
+    if (!containsRoot(safeResolveRealPath(config.dataDir))) rawDenied.push(config.dataDir);
   }
-
-  /** Copies of .env made before each settings change hold the same key as .env itself. */
-  const envBackupPrefix = config.envFile
-    ? `${normalizeForCompare(safeResolveRealPath(expandHome(config.envFile.trim())))}.backup.`
-    : null;
 
   const deniedPaths = dedupeResolved(
     rawDenied
       .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
-      .map((entry) => safeResolveRealPath(expandHome(entry.trim())))
+      .flatMap((entry) => namesOf(safeResolveRealPath(expandHome(entry.trim()))))
   );
+
+  /** Copies of .env made before each settings change hold the same key as .env itself. */
+  const envBackupPrefixes = config.envFile
+    ? namesOf(safeResolveRealPath(expandHome(config.envFile.trim()))).map((p) => `${normalizeForCompare(p)}.backup.`)
+    : [];
 
   const defaultBaseDir = allowedRoots[0] ?? path.resolve(process.cwd());
 
-  function toLexicalPath(inputPath) {
+  /** Full path as the caller wrote it, links not resolved. */
+  function asWritten(inputPath) {
     if (typeof inputPath !== 'string' || inputPath.trim().length === 0) {
       throw makeCodeError('INVALID_PATH', 'Path must be a non-empty string.');
     }
@@ -160,55 +194,52 @@ export function createSandbox(config = {}) {
       throw makeCodeError('INVALID_PATH', 'Path must not contain null bytes.');
     }
     const expanded = expandHome(inputPath.trim());
-    return path.isAbsolute(expanded)
+    const lexical = path.isAbsolute(expanded)
       ? path.resolve(expanded)
       : path.resolve(defaultBaseDir, expanded);
+    // ".env::$DATA" is ".env" itself: Windows reads "name:stream" as a stream of the file.
+    if (IS_WIN && lexical.slice(path.parse(lexical).root.length).includes(':')) {
+      throw makeCodeError('INVALID_PATH', `A Windows path has no ":" after the drive letter: ${inputPath}`);
+    }
+    return lexical;
   }
 
   function matchesDenied(candidatePath) {
-    if (envBackupPrefix && normalizeForCompare(candidatePath).startsWith(envBackupPrefix)) return true;
+    const key = normalizeForCompare(candidatePath);
+    if (envBackupPrefixes.some((prefix) => key.startsWith(prefix))) return true;
     return deniedPaths.some((denied) => isSameOrInside(candidatePath, denied));
   }
 
-  /** True when a blocked path sits below this folder: moving or deleting the folder would affect it. */
-  function containsDenied(resolvedPath) {
-    return deniedPaths.some((denied) => isSameOrInside(denied, resolvedPath) && fs.existsSync(denied));
-  }
-
   function matchesAllowed(candidatePath) {
-    return allowedRoots.some((root) => isSameOrInside(candidatePath, root));
+    return roots.some((root) => isSameOrInside(candidatePath, root));
   }
 
-  function isPathDenied(targetPath) {
-    if (typeof targetPath !== 'string' || targetPath.trim().length === 0 || targetPath.includes('\0')) {
-      return true;
-    }
-    const lexical = toLexicalPath(targetPath);
-    if (matchesDenied(lexical)) return true;
-    const resolved = safeResolveRealPath(lexical);
-    return matchesDenied(resolved);
+  /** True when `folder` is this path or lies above it, under any of their names. */
+  function contains(folder, resolvedPath) {
+    const inner = namesOf(resolvedPath);
+    return namesOf(folder).some((outer) => inner.some((name) => isSameOrInside(name, outer)));
   }
 
-  function isPathAllowed(targetPath) {
-    if (typeof targetPath !== 'string' || targetPath.trim().length === 0 || targetPath.includes('\0')) {
-      return false;
-    }
-    const lexical = toLexicalPath(targetPath);
-    if (matchesDenied(lexical)) return false;
-    const resolved = safeResolveRealPath(lexical);
-    if (matchesDenied(resolved)) return false;
-    return matchesAllowed(resolved);
+  /** True when a blocked path sits below this folder: moving or deleting the folder would affect it. */
+  function containsDenied(folder) {
+    return deniedPaths.some((denied) => contains(folder, denied) && fs.existsSync(denied));
+  }
+
+  /** True for a project folder itself and for every folder above one. */
+  function containsRoot(folder) {
+    return allowedRoots.some((root) => contains(folder, root));
   }
 
   function assertAllowedPath(inputPath, opts = { mustExist: false }) {
-    const lexical = toLexicalPath(inputPath);
+    const lexical = asWritten(inputPath);
     const resolved = resolveRealPath(lexical);
+    const located = locate(resolved);
 
-    if (matchesDenied(lexical) || matchesDenied(resolved)) {
+    if ([...new Set([lexical, resolved, located])].some(matchesDenied)) {
       throw makeCodeError('PATH_DENIED', `Access denied for path: ${inputPath}`);
     }
 
-    if (!matchesAllowed(resolved)) {
+    if (!matchesAllowed(resolved) && !matchesAllowed(located)) {
       throw makeCodeError('PATH_OUTSIDE_ROOTS', `Path is outside allowed roots: ${inputPath}`);
     }
 
@@ -221,10 +252,10 @@ export function createSandbox(config = {}) {
 
   return {
     assertAllowedPath,
-    isPathDenied,
-    isPathAllowed,
+    asWritten,
+    contains,
     containsDenied,
+    containsRoot,
     allowedRoots: [...allowedRoots],
-    deniedPaths: [...deniedPaths],
   };
 }
