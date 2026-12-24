@@ -31,7 +31,7 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const { test, finish } = createRunner(opts);
+const { test, skip, finish } = createRunner(opts);
 const ws = new Workspace(opts);
 
 const V1_HISTORY = path.join(REPO_ROOT, 'tests', 'fixtures', 'hub-v1.0.0.json');
@@ -44,6 +44,15 @@ function startupEntry() {
   return spawnSync('reg', ['query', key, '/v', 'AIHandoffMCP'], { encoding: 'utf8' }).stdout ?? '';
 }
 const startupBefore = startupEntry();
+
+/** Whether the WebView2 Runtime is installed; the app has no window without it. */
+function hasWebView2() {
+  const client = 'Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  return ['HKLM\\SOFTWARE\\WOW6432Node', 'HKLM\\SOFTWARE', 'HKCU\\Software'].some((root) => {
+    const { stdout } = spawnSync('reg', ['query', `${root}\\${client}`, '/v', 'pv'], { encoding: 'utf8' });
+    return /REG_SZ\s+[1-9]/.test(stdout ?? '');
+  });
+}
 
 /** Hand the project over to an AI's CLI and wait until the stand-in CLI has received the message. */
 async function handOffToCli(app, targetAi, mode, extra = {}) {
@@ -560,8 +569,11 @@ try {
     await one.quit();
   });
 
-  if (opts.window) {
-    await test('the app opens its real window and tray icon, and quits by itself', async () => {
+  const WINDOW = 'the app opens its real window and tray icon, and quits by itself';
+  if (opts.window && !hasWebView2()) {
+    skip(WINDOW, 'the WebView2 Runtime is not installed');
+  } else if (opts.window) {
+    await test(WINDOW, async () => {
       const app = await ws.app();
       await app.start({ args: ['--minimized'] });
       const profile = path.join(app.dir, 'AI-Handoff-MCP.exe.WebView2');

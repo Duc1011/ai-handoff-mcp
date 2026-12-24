@@ -33,13 +33,22 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "$Label failed with exit code $LASTEXITCODE" }
 }
 
+# Not Get-FileHash: Windows PowerShell does not find it when PowerShell 7 started this script, as on GitHub.
+function Get-Sha256 {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try { [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+
 # Relative path and SHA-256 of every file below a folder.
 function Get-Manifest {
     param([string]$Folder)
     $base = (Get-Item -LiteralPath $Folder -Force).FullName.TrimEnd('\', '/')
     Get-ChildItem -LiteralPath $base -Recurse -File -Force | ForEach-Object {
         $rel = $_.FullName.Substring($base.Length + 1).Replace('\', '/')
-        "$rel $((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)"
+        "$rel $(Get-Sha256 $_.FullName)"
     } | Sort-Object
 }
 
@@ -101,7 +110,7 @@ try {
     New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null
     $ZipPath = Join-Path $ReleaseDir "$Name.zip"
     Copy-Item -LiteralPath $Zip -Destination $ZipPath -Force
-    $Hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Hash = Get-Sha256 $ZipPath
     [System.IO.File]::WriteAllText((Join-Path $ReleaseDir 'SHA256SUMS.txt'), "$Hash  $Name.zip`n")
     Write-Host "==> $ZipPath ($((Get-Item -LiteralPath $ZipPath).Length) bytes)" -ForegroundColor Green
     Write-Host "==> SHA-256 $Hash" -ForegroundColor Green
