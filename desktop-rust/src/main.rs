@@ -11,6 +11,7 @@ mod courier;
 mod env_config;
 mod hub;
 mod icon;
+mod notify;
 mod pipeline;
 mod process;
 mod process_guard;
@@ -89,6 +90,7 @@ fn claim_installation() -> Result<Option<PathBuf>, String> {
 fn open_api(backend: &Arc<Backend>) -> Result<u16, String> {
     let port = start_http_server(Arc::clone(backend))?;
     autostart::write_instance_lock(&backend.data_dir, port, &backend.focus_token)?;
+    backend.start_notify_watcher(port);
     Ok(port)
 }
 

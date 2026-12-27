@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { createRunner, httpJson, isRunning, IS_WIN, REPO_ROOT, waitFor, Workspace } from './helpers/harness.mjs';
+import { createRunner, httpJson, isRunning, IS_WIN, REPO_ROOT, sleep, waitFor, Workspace } from './helpers/harness.mjs';
 
 function parseArgs(argv) {
   const opts = { packageDir: null, exe: null, only: '', window: false, keep: false };
@@ -61,6 +61,85 @@ async function shownSettings(app, by) {
   const { apiKey } = (await app.state()).config;
   const guides = new Function('state', `${source}; return connectionGuides;`)(await app.state());
   return Object.fromEntries(guides(`http://127.0.0.1:${app.port}/mcp`, apiKey).map((g) => [g[by], g.text]));
+}
+
+function readNotifyLog(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+/** Build a v1.1.0-shaped (schemaVersion 2) hub.json containing all five task statuses. */
+function makeV110Hub(projectDir) {
+  const projKey = projectDir.toLowerCase();
+  const mkTask = (id, status, extra = {}) => ({
+    id,
+    title: `Old ${status} task`,
+    fromAi: 'claude',
+    toAi: 'codex',
+    status,
+    priority: 'normal',
+    summaryDone: `Summary ${status}`,
+    filesChanged: [`src/${status}.mjs`],
+    nextSteps: '',
+    openQuestions: '',
+    resultSummary: status === 'done' ? 'Old result summary' : '',
+    completedBy: status === 'done' ? 'codex' : '',
+    notes: [{ author: 'claude', note: `Note ${status}`, ts: '2026-12-25T10:00:00.000Z' }],
+    createdAt: '2026-12-25T09:00:00.000Z',
+    updatedAt: '2026-12-25T10:00:00.000Z',
+    claimedAt: status === 'in_progress' ? '2026-12-25T09:30:00.000Z' : null,
+    completedAt: ['done', 'failed', 'cancelled'].includes(status) ? '2026-12-25T10:00:00.000Z' : null,
+    projectDir,
+    ...extra,
+  });
+  return {
+    schemaVersion: 2,
+    brief: { title: '', goal: '', rules: '', updatedBy: '', updatedAt: null },
+    briefs: {
+      [projKey]: {
+        title: 'v1.1.0 Project',
+        goal: 'Upgrade safety check',
+        rules: 'Zero spurious notifications',
+        updatedBy: 'user',
+        updatedAt: '2026-12-25T09:00:00.000Z',
+        projectDir,
+      },
+    },
+    tasks: [
+      mkTask(1, 'pending'),
+      mkTask(2, 'in_progress'),
+      mkTask(3, 'done'),
+      mkTask(4, 'failed'),
+      mkTask(5, 'cancelled'),
+    ],
+    notes: {
+      [`${projKey}|arch`]: {
+        key: 'arch',
+        content: 'Keep v1.1.0 format',
+        author: 'claude',
+        updatedAt: '2026-12-25T09:00:00.000Z',
+        projectDir,
+      },
+    },
+    checkpoints: [
+      {
+        id: 'cp-v110-1',
+        ai: 'codex',
+        projectDir,
+        summary: 'Checkpoint v1.1.0',
+        decisions: ['Keep schema v2'],
+        modifiedFiles: ['src/server.mjs'],
+        openIssues: [],
+        nextFocus: 'Release 1.2.0',
+        createdAt: '2026-12-25T10:00:00.000Z',
+      },
+    ],
+    nextTaskId: 6,
+  };
 }
 
 async function handOffToCli(app, targetAi, mode, extra = {}) {
@@ -860,6 +939,376 @@ try {
     assert.equal((await one.health()).pid, pid);
     await two.quit();
     await one.quit();
+  });
+
+  console.log('\nNotifications and task closing (v1.2.0)');
+
+  await test('each task notifies once when completed or failed', async () => {
+    const app = await ws.app();
+    const notifyLog = path.join(app.dir, 'notify.jsonl');
+    await app.start({ env: { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog } });
+    const A = ws.project('notify-once');
+    await app.selectProject(A);
+    const mcp = await app.mcp();
+
+    const { task: doneTask } = await app.post('/api/hub/task', { title: 'Finish report', fromAi: 'user', toAi: 'claude' });
+    await mcp.call('complete_task', {
+      id: doneTask.id,
+      completedBy: 'claude',
+      projectDir: A,
+      resultSummary: 'Report completed cleanly',
+      filesChanged: ['report.md'],
+    });
+    const failedRes = await handOffToCli(app, 'gemini', 'fail');
+    assert.equal((await app.waitPipeline()).status, 'failed');
+
+    const events = await waitFor(
+      () => {
+        const list = readNotifyLog(notifyLog);
+        return list.length >= 2 ? list : null;
+      },
+      { what: 'done and failed notifications', timeoutMs: 12000 },
+    );
+    assert.equal(events.length, 2);
+    const doneEvent = events.find((e) => e.taskId === doneTask.id);
+    const failEvent = events.find((e) => e.taskId === failedRes.taskId);
+    assert.equal(doneEvent?.status, 'done');
+    assert.equal(doneEvent?.projectDir, A);
+    assert.match(doneEvent?.body ?? '', /Report completed cleanly/);
+    assert.equal(failEvent?.status, 'failed');
+    assert.equal(failEvent?.projectDir, A);
+
+    // Force hub.json mtime/size to change and let another poll cycle run: still exactly one per task.
+    await app.post('/api/hub/task', { title: 'Unrelated pending task', fromAi: 'user', toAi: 'claude' });
+    await sleep(2600);
+    assert.equal(readNotifyLog(notifyLog).length, 2, 'must not re-notify already emitted tasks');
+    await app.quit();
+  });
+
+  await test('restarting the app does not re-notify already completed or failed tasks', async () => {
+    const app = await ws.app();
+    const notifyLog = path.join(app.dir, 'notify.jsonl');
+    const notifyEnv = { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog };
+    await app.start({ env: notifyEnv });
+    const A = ws.project('notify-restart');
+    await app.selectProject(A);
+    const mcp = await app.mcp();
+
+    const { task: doneTask } = await app.post('/api/hub/task', { title: 'Done before restart', fromAi: 'user', toAi: 'claude' });
+    await mcp.call('complete_task', { id: doneTask.id, completedBy: 'claude', projectDir: A, resultSummary: 'Saved' });
+    await handOffToCli(app, 'gemini', 'fail');
+    assert.equal((await app.waitPipeline()).status, 'failed');
+    await waitFor(() => readNotifyLog(notifyLog).length === 2, { what: 'initial notifications', timeoutMs: 12000 });
+
+    await app.quit();
+    await app.start({ env: notifyEnv });
+    await app.waitServer();
+    // Mutate hub.json to force the watcher to read it after restart.
+    await app.post('/api/hub/task', { title: 'Pending after restart', fromAi: 'user', toAi: 'claude' });
+    await sleep(2600);
+    assert.equal(readNotifyLog(notifyLog).length, 2, 'restart must not re-notify historical done/failed tasks');
+    await app.quit();
+  });
+
+  await test('closing a task marks it cancelled, skips notification, and excludes it from done stats', async () => {
+    const app = await ws.app();
+    const notifyLog = path.join(app.dir, 'notify.jsonl');
+    await app.start({ env: { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog } });
+    const A = ws.project('task-close');
+    await app.selectProject(A);
+
+    const { task } = await app.post('/api/hub/task', { title: 'Close me', fromAi: 'user', toAi: 'codex' });
+    const closed = await app.post('/api/hub/task/close', { id: task.id, projectDir: A, reason: 'No longer needed' });
+    assert.equal(closed.ok, true);
+    assert.equal(closed.task.status, 'cancelled');
+
+    const diskTask = app.hubOnDisk().tasks.find((t) => t.id === task.id);
+    assert.equal(diskTask.status, 'cancelled');
+    const state = await app.state();
+    assert.equal(state.hub.stats.done, 0);
+    assert.equal(state.hub.stats.cancelled, 1);
+
+    await app.post('/api/hub/task', { title: 'Trigger poll', fromAi: 'user', toAi: 'claude' });
+    await sleep(2600);
+    assert.deepEqual(readNotifyLog(notifyLog), [], 'closing a task must never notify');
+    await app.quit();
+  });
+
+  await test('complete_task after user close preserves resultSummary and filesChanged without reopening', async () => {
+    const app = await ws.app();
+    const notifyLog = path.join(app.dir, 'notify.jsonl');
+    await app.start({ env: { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog } });
+    const A = ws.project('close-then-complete');
+    await app.selectProject(A);
+    const mcp = await app.mcp();
+
+    const { task } = await app.post('/api/hub/task', { title: 'Late finish', fromAi: 'user', toAi: 'claude' });
+    await app.post('/api/hub/task/close', { id: task.id, projectDir: A, reason: 'User stopped waiting' });
+
+    const completed = await mcp.call('complete_task', {
+      id: task.id,
+      completedBy: 'claude',
+      projectDir: A,
+      resultSummary: 'Late AI output summary',
+      filesChanged: ['src/late.mjs', 'src/extra.mjs'],
+    });
+    assert.equal(completed.keptClosed, true);
+    assert.equal(completed.followUpTask, null);
+    assert.equal(completed.task.status, 'cancelled');
+    assert.match(completed.task.resultSummary, /Late AI output summary/);
+    assert.deepEqual(completed.task.filesChanged, ['src/late.mjs', 'src/extra.mjs']);
+
+    const diskTask = app.hubOnDisk().tasks.find((t) => t.id === task.id);
+    assert.equal(diskTask.status, 'cancelled');
+    assert.match(diskTask.resultSummary, /Late AI output summary/);
+    assert.deepEqual(diskTask.filesChanged, ['src/late.mjs', 'src/extra.mjs']);
+    assert.ok(diskTask.notes.some((n) => n.note === 'Kết quả gửi sau khi task đã đóng.'));
+    const state = await app.state();
+    assert.equal(state.hub.stats.done, 0);
+    assert.equal(state.hub.stats.cancelled, 1);
+
+    await sleep(2600);
+    assert.deepEqual(readNotifyLog(notifyLog), [], 'late completion of a closed task must not notify');
+    await app.quit();
+  });
+
+  await test('mismatched close returns 409; notify/open sets pendingOpenTask without switching project and ack clears it', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('notify-proj-a'), ws.project('notify-proj-b')];
+    await app.selectProject(A);
+
+    const { task } = await app.post('/api/hub/task', { title: 'Scoped task', fromAi: 'user', toAi: 'claude' });
+    const staleClose = await app.raw('POST', '/api/hub/task/close', { id: task.id, projectDir: B });
+    assert.equal(staleClose.status, 409, staleClose.text);
+    assert.equal(app.hubOnDisk().tasks.find((t) => t.id === task.id).status, 'pending');
+
+    const opened = await app.raw('POST', '/api/notify/open', { taskId: task.id, projectDir: B });
+    assert.equal(opened.status, 200, opened.text);
+    assert.equal(opened.json.ok, true);
+
+    const afterOpen = await app.state();
+    assert.deepEqual(afterOpen.pendingOpenTask, { id: task.id, projectDir: B });
+    assert.equal(afterOpen.config.activeProject, A, 'notify/open must not auto-switch the active project');
+
+    const acked = await app.post('/api/notify/ack', {});
+    assert.equal(acked.ok, true);
+    assert.equal((await app.state()).pendingOpenTask, null);
+    await app.quit();
+  });
+
+  await test('loading a v1.1.0 hub.json fixture works seamlessly with zero notifications for old tasks', async () => {
+    const app = await ws.app();
+    const A = ws.project('fixture-v110');
+    const notifyLog = path.join(app.dir, 'notify.jsonl');
+    fs.mkdirSync(app.dataDir, { recursive: true });
+    fs.writeFileSync(path.join(app.dataDir, 'hub.json'), JSON.stringify(makeV110Hub(A), null, 2), 'utf8');
+    // Pre-existing v1.1.0 .env without MCP_NOTIFICATIONS key.
+    app.writeEnv({ PORT: app.port, MCP_API_KEY: app.apiKey, MCP_HOST: '127.0.0.1', MCP_ACTIVE_PROJECT: A });
+
+    await app.start({ env: { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog } });
+    await app.waitServer();
+
+    assert.equal((await app.health()).version, '1.2.0');
+    const state = await app.state();
+    assert.equal(state.notificationsEnabled, true);
+    assert.equal(state.config.notificationsEnabled, true);
+    assert.equal(state.hub.tasks.length, 5);
+    assert.deepEqual(
+      [state.hub.stats.pending, state.hub.stats.in_progress, state.hub.stats.done, state.hub.stats.failed, state.hub.stats.cancelled],
+      [1, 1, 1, 1, 1],
+    );
+
+    const mcp = await app.mcp();
+    const ctx = await mcp.call('get_handoff_context', { projectDir: A });
+    assert.equal(ctx.brief.title, 'v1.1.0 Project');
+    assert.equal(ctx.latestCheckpoint.id, 'cp-v110-1');
+
+    // Mutate hub.json to force a watcher poll pass.
+    await app.post('/api/hub/task', { title: 'Post-upgrade task', fromAi: 'user', toAi: 'claude' });
+    await sleep(2600);
+    assert.deepEqual(readNotifyLog(notifyLog), [], 'old v1.1.0 tasks must never fire notifications');
+    await app.quit();
+  });
+
+  await test('toggling notifications off suppresses notifications and persists across restart', async () => {
+    const app = await ws.app();
+    const notifyLog = path.join(app.dir, 'notify.jsonl');
+    const notifyEnv = { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog };
+    await app.start({ env: notifyEnv });
+    const A = ws.project('notify-toggle');
+    await app.selectProject(A);
+
+    const offRes = await app.post('/api/notifications', { enabled: false });
+    assert.equal(offRes.ok, true);
+    assert.equal(offRes.notificationsEnabled, false);
+    let state = await app.state();
+    assert.equal(state.notificationsEnabled, false);
+    assert.equal(state.config.notificationsEnabled, false);
+
+    let mcp = await app.mcp();
+    const { task: mutedTask } = await app.post('/api/hub/task', { title: 'While muted', fromAi: 'user', toAi: 'claude' });
+    await mcp.call('complete_task', { id: mutedTask.id, completedBy: 'claude', projectDir: A, resultSummary: 'Silent done' });
+    await sleep(2600);
+    assert.deepEqual(readNotifyLog(notifyLog), [], 'muted notifications must suppress delivery');
+
+    await app.quit();
+    await app.start({ env: notifyEnv });
+    await app.waitServer();
+    state = await app.state();
+    assert.equal(state.notificationsEnabled, false, 'disabled preference must persist across restart');
+    assert.equal(state.config.notificationsEnabled, false);
+    assert.equal(app.readEnv().MCP_NOTIFICATIONS, 'false');
+
+    // Re-enabling must not flood tasks that finished while muted, but new completions must notify.
+    const onRes = await app.post('/api/notifications', { enabled: true });
+    assert.equal(onRes.notificationsEnabled, true);
+    await app.post('/api/hub/task', { title: 'Force poll after unmute', fromAi: 'user', toAi: 'claude' });
+    await sleep(2600);
+    assert.deepEqual(readNotifyLog(notifyLog), [], 're-enabling must not retroactively notify muted tasks');
+
+    mcp = await app.mcp();
+    const { task: liveTask } = await app.post('/api/hub/task', { title: 'After unmute', fromAi: 'user', toAi: 'claude' });
+    await mcp.call('complete_task', { id: liveTask.id, completedBy: 'claude', projectDir: A, resultSummary: 'Live toast' });
+    const events = await waitFor(
+      () => {
+        const list = readNotifyLog(notifyLog);
+        return list.length >= 1 ? list : null;
+      },
+      { what: 'notification after re-enabling', timeoutMs: 12000 },
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].taskId, liveTask.id);
+    assert.equal(events[0].status, 'done');
+    await app.quit();
+  });
+
+  await test('clean Git repo handoff labels HEAD commit files clearly and omits them from task filesChanged', async () => {
+    const whereGit = spawnSync(IS_WIN ? 'where' : 'which', ['git'], { encoding: 'utf8' });
+    const gitExe = (whereGit.stdout || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    assert.ok(gitExe, 'git executable must be available for this test');
+    const gitDir = path.dirname(gitExe);
+    const app = await (await ws.app()).start({
+      env: { PATH: [ws.childEnv().PATH, gitDir].join(path.delimiter) },
+    });
+    const repo = ws.project('clean-git-repo');
+    const git = (...args) => {
+      const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+      assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr || r.stdout}`);
+      return (r.stdout || '').trim();
+    };
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test User');
+    fs.writeFileSync(path.join(repo, 'committed.txt'), 'hello committed world\n', 'utf8');
+    git('add', '.');
+    git('commit', '-m', 'Initial commit');
+    assert.equal(git('status', '--porcelain'), '');
+
+    await app.selectProject(repo);
+    const res = await handOffToCli(app, 'claude', 'ok', { instruction: 'Check clean repo' });
+    await app.waitPipeline();
+    assert.match(res.prompt, /File trong commit mới nhất/);
+    assert.doesNotMatch(res.prompt, /File vừa thay đổi/);
+    assert.doesNotMatch(res.prompt, /## File thay đổi/);
+    const task = app.hubOnDisk().tasks.find((t) => t.id === res.taskId);
+    assert.ok(task, 'handoff task should be recorded');
+    assert.deepEqual(task.filesChanged, [], 'old committed files must not be saved as uncommitted task changes');
+    await app.quit();
+  });
+
+  await test('closing a missing task returns 404 and closing another project task returns 409 without suppressing its notification', async () => {
+    const app = await ws.app();
+    const notifyLog = path.join(app.dir, 'notify.jsonl');
+    await app.start({ env: { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog } });
+    const [A, B] = [ws.project('close-own-a'), ws.project('close-own-b')];
+    await app.selectProject(A);
+    const { task: taskA } = await app.post('/api/hub/task', { title: 'Task in A', fromAi: 'user', toAi: 'claude' });
+
+    await app.selectProject(B);
+    const missing = await app.raw('POST', '/api/hub/task/close', { id: 999999, projectDir: B });
+    assert.equal(missing.status, 404, missing.text);
+
+    const wrongProject = await app.raw('POST', '/api/hub/task/close', { id: taskA.id, projectDir: B });
+    assert.equal(wrongProject.status, 409, wrongProject.text);
+    assert.equal(app.hubOnDisk().tasks.find((t) => t.id === taskA.id).status, 'pending');
+
+    // Failed close must not have suppressed taskA's notification when it actually completes.
+    await app.selectProject(A);
+    const mcp = await app.mcp();
+    await mcp.call('complete_task', {
+      id: taskA.id,
+      completedBy: 'claude',
+      projectDir: A,
+      resultSummary: 'Completed after rejected close',
+    });
+    const events = await waitFor(
+      () => {
+        const list = readNotifyLog(notifyLog);
+        return list.some((e) => e.taskId === taskA.id) ? list : null;
+      },
+      { what: 'notification for taskA after rejected close', timeoutMs: 12000 },
+    );
+    assert.equal(events.filter((e) => e.taskId === taskA.id).length, 1);
+    await app.quit();
+  });
+
+  await test('closing a task while its CLI is running requires stopCli and stops the CLI before closing', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('close-running-cli');
+    await app.selectProject(A);
+
+    const res = await handOffToCli(app, 'claude', 'hang');
+    await waitFor(async () => (await app.state()).cli.pipeline.status === 'running', { what: 'pipeline to enter running state' });
+
+    const refused = await app.raw('POST', '/api/hub/task/close', { id: res.taskId, projectDir: A });
+    assert.equal(refused.status, 409, refused.text);
+    assert.match(refused.text, /đang chạy CLI/);
+    assert.equal((await app.state()).cli.pipeline.status, 'running', 'pipeline must stay running without stopCli');
+
+    const closed = await app.raw('POST', '/api/hub/task/close', {
+      id: res.taskId,
+      projectDir: A,
+      stopCli: true,
+      reason: 'User stopped running CLI',
+    });
+    assert.equal(closed.status, 200, closed.text);
+    assert.equal(closed.json.ok, true);
+    assert.equal(closed.json.stoppedCli, true);
+    assert.equal(closed.json.task.status, 'cancelled');
+
+    const afterPipeline = await waitFor(
+      async () => {
+        const st = (await app.state()).cli.pipeline.status;
+        return st !== 'running' ? st : null;
+      },
+      { what: 'pipeline to stop after close with stopCli', timeoutMs: 10000 },
+    );
+    assert.notEqual(afterPipeline, 'running');
+    await app.quit();
+  });
+
+  await test('package-lock.json version matches package.json version', async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    const lock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'));
+    assert.equal(lock.version, pkg.version);
+    assert.equal(lock.packages?.['']?.version, pkg.version);
+  });
+
+  await test('headless mode without AI_HANDOFF_TEST_NOTIFY_LOG skips Windows toast cleanly', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('headless-no-toast');
+    await app.selectProject(A);
+    const mcp = await app.mcp();
+    const { task } = await app.post('/api/hub/task', { title: 'Headless quiet task', fromAi: 'user', toAi: 'claude' });
+    await mcp.call('complete_task', {
+      id: task.id,
+      completedBy: 'claude',
+      projectDir: A,
+      resultSummary: 'Should not show a Windows toast while headless',
+    });
+    await sleep(2600);
+    assert.doesNotMatch(app.log, /Không hiện được thông báo Windows/);
+    await app.quit();
   });
 
   if (opts.window && !hasWebView2()) {

@@ -917,7 +917,26 @@ impl HubStore {
         })
     }
 
+    pub fn hub_json_path(&self) -> &Path {
+        &self.hub_path
+    }
+
+    /// Read all tasks across all projects without modifying the file.
+    pub fn all_tasks(&self) -> Result<Vec<Task>, String> {
+        Ok(self.read()?.tasks)
+    }
+
     pub fn complete_task(&self, id: u64, completed_by: &str, result_summary: &str) -> Result<Task, String> {
+        self.complete_task_with_files(id, completed_by, result_summary, &[])
+    }
+
+    pub fn complete_task_with_files(
+        &self,
+        id: u64,
+        completed_by: &str,
+        result_summary: &str,
+        files_changed: &[String],
+    ) -> Result<Task, String> {
         self.change_task(id, |task| {
             // The AI may already have completed the task itself over MCP; its own summary is better.
             if task.status == "done" {
@@ -925,9 +944,52 @@ impl HubStore {
                 return Ok(());
             }
             let now = now_iso();
+            let who = ai_name(completed_by, or(&task.to_ai, "unknown"));
+            let trimmed_summary = result_summary.trim();
+            // A task closed by the user stays cancelled, while still recording late results.
+            if task.status == "cancelled" {
+                if !trimmed_summary.is_empty() {
+                    if task.result_summary.trim().is_empty() {
+                        task.result_summary = trimmed_summary.to_string();
+                    } else if task.result_summary.trim() != trimmed_summary {
+                        task.result_summary = format!("{}\n\n{}", task.result_summary.trim(), trimmed_summary);
+                    }
+                }
+                if !files_changed.is_empty() {
+                    let combined = task
+                        .files_changed
+                        .iter()
+                        .map(String::as_str)
+                        .chain(files_changed.iter().map(String::as_str));
+                    task.files_changed = clean_list(combined);
+                }
+                if !completed_by.trim().is_empty() {
+                    task.completed_by = ai_name(completed_by, "ai");
+                }
+                if task.completed_at.is_none() {
+                    task.completed_at = Some(now.clone());
+                }
+                task.updated_at = now.clone();
+                task.run_id = None;
+                task.notes.push(TaskNote {
+                    author: ai_name(completed_by, or(&task.to_ai, "ai")),
+                    note: "Kết quả gửi sau khi task đã đóng.".to_string(),
+                    ts: now,
+                    ..TaskNote::default()
+                });
+                return Ok(());
+            }
             task.status = "done".to_string();
-            task.completed_by = ai_name(completed_by, or(&task.to_ai, "unknown"));
-            task.result_summary = result_summary.trim().to_string();
+            task.completed_by = who;
+            task.result_summary = trimmed_summary.to_string();
+            if !files_changed.is_empty() {
+                let combined = task
+                    .files_changed
+                    .iter()
+                    .map(String::as_str)
+                    .chain(files_changed.iter().map(String::as_str));
+                task.files_changed = clean_list(combined);
+            }
             task.completed_at = Some(now.clone());
             task.updated_at = now;
             task.run_id = None;
@@ -1507,6 +1569,88 @@ mod tests {
         assert_eq!((get(id).status.as_str(), get(waiting).status.as_str()), ("failed", "pending"));
 
         assert!(store.start_run(999, "claude", "run-4").unwrap_err().contains("#999"));
+    }
+
+    #[test]
+    fn completing_a_cancelled_task_keeps_it_cancelled_and_records_late_result() {
+        let (_dir, store) = open("complete_cancelled");
+        let task = store
+            .create_task(CreateTaskInput {
+                title: "Long task".to_string(),
+                from_ai: "claude".to_string(),
+                to_ai: "codex".to_string(),
+                files_changed: vec!["src/a.rs".to_string()],
+                project_dir: A.to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let closed = store.end_task(task.id, "user", Ending::Cancelled, "Đã đóng thủ công").unwrap();
+        assert_eq!(closed.status, "cancelled");
+
+        let late = store
+            .complete_task_with_files(
+                task.id,
+                "codex",
+                "  Đã hoàn thành phần còn lại  ",
+                &["src/a.rs".to_string(), "src/b.rs".to_string()],
+            )
+            .unwrap();
+        assert_eq!(late.status, "cancelled");
+        assert_eq!(late.result_summary, "Đã hoàn thành phần còn lại");
+        assert_eq!(late.completed_by, "codex");
+        assert_eq!(late.files_changed, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(late.notes.last().unwrap().note, "Kết quả gửi sau khi task đã đóng.");
+
+        // Empty result keeps previous summary and files intact.
+        let late2 = store.complete_task(task.id, "", "   ").unwrap();
+        assert_eq!(late2.status, "cancelled");
+        assert_eq!(late2.result_summary, "Đã hoàn thành phần còn lại");
+        assert_eq!(late2.completed_by, "codex");
+        assert_eq!(late2.files_changed, vec!["src/a.rs", "src/b.rs"]);
+
+        // Second distinct late result appends instead of overwriting.
+        let late3 = store.complete_task(task.id, "codex", "Ghi chú bổ sung").unwrap();
+        assert_eq!(late3.status, "cancelled");
+        assert_eq!(late3.result_summary, "Đã hoàn thành phần còn lại\n\nGhi chú bổ sung");
+
+        // Exact duplicate does not append again.
+        let late4 = store.complete_task(task.id, "codex", "Đã hoàn thành phần còn lại\n\nGhi chú bổ sung").unwrap();
+        assert_eq!(late4.result_summary, "Đã hoàn thành phần còn lại\n\nGhi chú bổ sung");
+
+        let snap = store.snapshot(A).unwrap();
+        assert_eq!(snap.stats.all.done, 0);
+        assert_eq!(snap.stats.all.cancelled, 1);
+    }
+
+    #[test]
+    fn v1_1_0_hub_json_loads_all_task_statuses_without_data_loss() {
+        let (dir, store) = open("v110_compat");
+        let v110 = serde_json::json!({
+            "schemaVersion": 2,
+            "brief": {},
+            "briefs": {},
+            "tasks": [
+                { "id": 1, "title": "p", "fromAi": "claude", "toAi": "codex", "status": "pending", "projectDir": A, "createdAt": "2026-12-23T01:00:00.000Z", "updatedAt": "2026-12-23T01:00:00.000Z" },
+                { "id": 2, "title": "i", "fromAi": "claude", "toAi": "codex", "status": "in_progress", "projectDir": A, "createdAt": "2026-12-23T01:00:00.000Z", "updatedAt": "2026-12-23T01:00:00.000Z" },
+                { "id": 3, "title": "d", "fromAi": "claude", "toAi": "codex", "status": "done", "resultSummary": "ok", "projectDir": A, "createdAt": "2026-12-23T01:00:00.000Z", "updatedAt": "2026-12-23T01:00:00.000Z" },
+                { "id": 4, "title": "f", "fromAi": "claude", "toAi": "codex", "status": "failed", "projectDir": A, "createdAt": "2026-12-23T01:00:00.000Z", "updatedAt": "2026-12-23T01:00:00.000Z" },
+                { "id": 5, "title": "c", "fromAi": "claude", "toAi": "codex", "status": "cancelled", "projectDir": A, "createdAt": "2026-12-23T01:00:00.000Z", "updatedAt": "2026-12-23T01:00:00.000Z" }
+            ],
+            "notes": {},
+            "checkpoints": [],
+            "nextTaskId": 6
+        });
+        fs::write(dir.join("hub.json"), v110.to_string()).unwrap();
+
+        let snap = store.snapshot(A).unwrap();
+        assert_eq!(snap.tasks.len(), 5);
+        assert_eq!(snap.stats.all.pending, 1);
+        assert_eq!(snap.stats.all.in_progress, 1);
+        assert_eq!(snap.stats.all.done, 1);
+        assert_eq!(snap.stats.all.failed, 1);
+        assert_eq!(snap.stats.all.cancelled, 1);
+        assert_eq!(snap.stats.all.total, 5);
+        assert_eq!(store.all_tasks().unwrap().len(), 5);
     }
 
     #[test]

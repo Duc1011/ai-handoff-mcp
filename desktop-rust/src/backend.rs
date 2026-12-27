@@ -12,6 +12,7 @@ use crate::env_config::{
     upgrade_env_file, write_env_config, DetectedSensitive, EnvConfig, PublicConfig, UpgradeNotice,
 };
 use crate::hub::{read_recent_audit, Checkpoint, HubSnapshot, HubStore, DAMAGED_MESSAGE};
+use crate::notify::TaskNotifyWatcher;
 use crate::pipeline::{CliPayload, PipelineManager};
 use crate::process::{for_each_line, hide_window, kill_and_reap, kill_process_tree};
 use crate::process_guard::{self, PortHolder};
@@ -80,6 +81,13 @@ struct ServerProcess {
     child: Child,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOpenTask {
+    pub id: u64,
+    pub project_dir: String,
+}
+
 struct InnerState {
     next_gen: u64,
     /// Start in progress. It ends early when this no longer holds its number.
@@ -92,6 +100,7 @@ struct InnerState {
     project_context: Option<ProjectContextSnapshot>,
     channels_scanned: bool,
     upgrade_notice: Option<UpgradeNotice>,
+    pending_open_task: Option<PendingOpenTask>,
     window_open: bool,
     quitting: bool,
 }
@@ -114,6 +123,7 @@ pub struct Backend {
     /// For automated tests: no window, dialogs, clipboard, AI apps or Windows start-up entry.
     headless: bool,
     hub: Arc<HubStore>,
+    notify_watcher: TaskNotifyWatcher,
     pipeline: PipelineManager,
     /// Settings are changed by reading, editing and replacing .env: one change at a time.
     env_gate: Mutex<()>,
@@ -153,6 +163,8 @@ struct StatePayload {
     /// Command of another copy of this app that Windows starts at sign-in.
     autostart_elsewhere: Option<String>,
     autostart_server: bool,
+    notifications_enabled: bool,
+    pending_open_task: Option<PendingOpenTask>,
     project_context: Option<ProjectContextSnapshot>,
     latest_checkpoint: Option<Checkpoint>,
     hub: HubSnapshot,
@@ -227,6 +239,7 @@ impl Backend {
         let upgrade_notice = fs::read_to_string(&notice_file).ok().and_then(|raw| serde_json::from_str(&raw).ok());
 
         let hub = Arc::new(HubStore::new(&data_dir));
+        let notify_watcher = TaskNotifyWatcher::new(cfg.notifications_enabled, headless);
         let backend = Arc::new(Self {
             server_file: root_dir.join("src").join("server.mjs"),
             root_dir,
@@ -235,6 +248,7 @@ impl Backend {
             focus_token: generate_key(),
             headless,
             pipeline: PipelineManager::new(data_dir.clone(), Arc::clone(&hub)),
+            notify_watcher,
             hub,
             data_dir,
             env_gate: Mutex::new(()),
@@ -248,6 +262,7 @@ impl Backend {
                 project_context: None,
                 channels_scanned: false,
                 upgrade_notice,
+                pending_open_task: None,
                 window_open: false,
                 quitting: false,
             }),
@@ -258,7 +273,35 @@ impl Backend {
             Ok(count) => backend.log(&format!("Đã đóng {} task có CLI bị ngắt khi app tắt lần trước.", count)),
             Err(err) => backend.log(&format!("Lỗi: {}", err)),
         }
+        // Seed after interrupted runs are closed so startup never notifies for pre-existing or recovered tasks.
+        backend.notify_watcher.seed_from_hub(&backend.hub);
         Ok(backend)
+    }
+
+    pub fn start_notify_watcher(self: &Arc<Self>, _manager_port: u16) {
+        let on_activate = {
+            let me = Arc::clone(self);
+            Arc::new(move |task_id: u64, project_dir: String| {
+                me.lock().pending_open_task = Some(PendingOpenTask {
+                    id: task_id,
+                    project_dir,
+                });
+                (me.notify)(AppEvent::FocusWindow);
+                me.emit_state_changed();
+            })
+        };
+        let on_error = {
+            let me = Arc::clone(self);
+            Arc::new(move |message: String| {
+                me.log(&format!("Thông báo Windows: {}", message));
+            })
+        };
+        let _ = self.notify_watcher.start_watcher_thread(
+            self.hub.hub_json_path().to_path_buf(),
+            Arc::clone(&self.hub),
+            on_activate,
+            on_error,
+        );
     }
 
     fn lock(&self) -> MutexGuard<'_, InnerState> {
@@ -543,6 +586,7 @@ impl Backend {
         if std::mem::replace(&mut self.lock().quitting, true) {
             return;
         }
+        self.notify_watcher.stop();
         self.pipeline.stop_and_wait(Duration::from_secs(8));
         self.stop_server();
     }
@@ -681,6 +725,8 @@ impl Backend {
             autostart_enabled,
             autostart_elsewhere,
             autostart_server: cfg.autostart_server,
+            notifications_enabled: cfg.notifications_enabled,
+            pending_open_task: st.pending_open_task.clone(),
             project_context,
             latest_checkpoint: hub.latest_checkpoint.clone(),
             hub,
@@ -695,6 +741,12 @@ impl Backend {
             server_file: self.server_file.to_string_lossy().to_string(),
             data_dir: self.data_dir.to_string_lossy().to_string(),
         })
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.notify_watcher.stop();
     }
 }
 

@@ -988,6 +988,156 @@ async function main() {
       assert.equal(renderHandoffMarkdown(state, '2026-12-23T00:00:00.000Z'), read('handoff-expected.md'));
     });
 
+    await runTest('completeTask on a cancelled task keeps it cancelled, preserves result & files, and appends a note', () => {
+      const dir = path.join(tmpBase, 'hub-cancelled');
+      const store = createHubStore(dir);
+      const task = store.createTask({
+        title: 'Closed before AI returned',
+        fromAi: 'claude',
+        toAi: 'codex',
+        filesChanged: ['src/existing.mjs'],
+        projectDir: tmpRoot,
+      });
+      const hubPath = path.join(dir, 'hub.json');
+      const raw = readHub(dir);
+      raw.tasks[0].status = 'cancelled';
+      raw.tasks[0].updatedAt = '2026-12-27T00:00:00.000Z';
+      raw.tasks[0].notes.push({ author: 'user', note: 'Closed by user', ts: '2026-12-27T00:00:00.000Z' });
+      fs.writeFileSync(hubPath, JSON.stringify(raw, null, 2), 'utf8');
+
+      const first = store.completeTask(task.id, {
+        completedBy: 'Codex',
+        resultSummary: 'Finished late work',
+        filesChanged: ['src/a.mjs', 'src/existing.mjs', 'src/a.mjs'],
+        nextHandoffTo: 'gemini',
+        projectDir: tmpRoot,
+      });
+      assert.equal(first.keptClosed, true);
+      assert.equal(first.followUpTask, null);
+      assert.equal(first.task.status, 'cancelled');
+      assert.equal(first.task.completedBy, 'codex');
+      assert.equal(first.task.resultSummary, 'Finished late work');
+      assert.deepEqual(first.task.filesChanged, ['src/existing.mjs', 'src/a.mjs']);
+      assert.notEqual(first.task.updatedAt, '2026-12-27T00:00:00.000Z');
+      assert.equal(first.task.completedAt, null);
+      assert.equal(first.task.notes.length, 2);
+      assert.equal(first.task.notes[1].author, 'codex');
+      assert.equal(first.task.notes[1].note, 'Kết quả gửi sau khi task đã đóng.');
+
+      // Second late report appends summary cleanly without losing prior info
+      const second = store.completeTask(task.id, {
+        completedBy: 'codex',
+        resultSummary: 'Extra verification details',
+        filesChanged: ['src/b.mjs', 'src/a.mjs'],
+        projectDir: tmpRoot,
+      });
+      assert.equal(second.keptClosed, true);
+      assert.equal(second.task.status, 'cancelled');
+      assert.equal(second.task.resultSummary, 'Finished late work\n\nExtra verification details');
+      assert.deepEqual(second.task.filesChanged, ['src/existing.mjs', 'src/a.mjs', 'src/b.mjs']);
+
+      // Omitted resultSummary and completedBy must not wipe saved values
+      const third = store.completeTask(task.id, { projectDir: tmpRoot });
+      assert.equal(third.keptClosed, true);
+      assert.equal(third.task.completedBy, 'codex');
+      assert.equal(third.task.resultSummary, 'Finished late work\n\nExtra verification details');
+      assert.equal(third.task.notes.at(-1).author, 'codex');
+
+      const snap = store.getSnapshot({ projectDir: tmpRoot });
+      assert.equal(snap.tasks.length, 1, 'no follow-up task created');
+      assert.equal(snap.stats.total, 1);
+      assert.equal(snap.stats.done, 0);
+      assert.equal(snap.stats.cancelled, 1);
+    });
+
+    await runTest('v1.1.0-style hub.json with all five statuses loads seamlessly without data loss', () => {
+      const dir = path.join(tmpBase, 'hub-v110');
+      fs.mkdirSync(dir, { recursive: true });
+      const proj = 'C:\\Work\\Proj110';
+      const projKey = proj.toLowerCase();
+      const mkTask = (id, status, extra = {}) => ({
+        id,
+        title: `Task ${status}`,
+        fromAi: 'claude',
+        toAi: 'codex',
+        status,
+        priority: 'normal',
+        summaryDone: `Summary ${status}`,
+        filesChanged: [`src/${status}.mjs`],
+        nextSteps: '',
+        openQuestions: '',
+        resultSummary: status === 'done' ? 'All done' : '',
+        completedBy: status === 'done' ? 'codex' : '',
+        notes: [{ author: 'claude', note: `Note ${status}`, ts: '2026-12-25T10:00:00.000Z' }],
+        createdAt: '2026-12-25T09:00:00.000Z',
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        claimedAt: status === 'in_progress' ? '2026-12-25T09:30:00.000Z' : null,
+        completedAt: ['done', 'failed', 'cancelled'].includes(status) ? '2026-12-25T10:00:00.000Z' : null,
+        projectDir: proj,
+        ...extra,
+      });
+      const v110 = {
+        schemaVersion: 2,
+        brief: { title: '', goal: '', rules: '', updatedBy: '', updatedAt: null },
+        briefs: {
+          [projKey]: {
+            title: 'v1.1.0 Project',
+            goal: 'Back-compat check',
+            rules: 'No data loss',
+            updatedBy: 'user',
+            updatedAt: '2026-12-25T09:00:00.000Z',
+            projectDir: proj,
+          },
+        },
+        tasks: [
+          mkTask(1, 'pending'),
+          mkTask(2, 'in_progress', { runId: 'run-abc' }),
+          mkTask(3, 'done'),
+          mkTask(4, 'failed'),
+          mkTask(5, 'cancelled'),
+        ],
+        notes: {
+          [`${projKey}|arch`]: {
+            key: 'arch',
+            content: 'Keep v1.1.0 format',
+            author: 'claude',
+            updatedAt: '2026-12-25T09:00:00.000Z',
+            projectDir: proj,
+          },
+        },
+        checkpoints: [
+          {
+            id: 'cp-v110-1',
+            ai: 'codex',
+            projectDir: proj,
+            summary: 'Checkpoint v1.1.0',
+            decisions: ['Keep schema v2'],
+            modifiedFiles: ['src/server.mjs'],
+            openIssues: [],
+            nextFocus: 'Release 1.2.0',
+            createdAt: '2026-12-25T10:00:00.000Z',
+          },
+        ],
+        nextTaskId: 6,
+      };
+      fs.writeFileSync(path.join(dir, 'hub.json'), JSON.stringify(v110, null, 2), 'utf8');
+
+      const store = createHubStore(dir);
+      const snap = store.getSnapshot({ projectDir: proj });
+      assert.equal(snap.brief.title, 'v1.1.0 Project');
+      assert.equal(snap.tasks.length, 5);
+      assert.equal(snap.tasks.find((t) => t.id === 2).runId, 'run-abc');
+      assert.equal(snap.stats.total, 5);
+      assert.equal(snap.stats.pending, 1);
+      assert.equal(snap.stats.in_progress, 1);
+      assert.equal(snap.stats.done, 1);
+      assert.equal(snap.stats.failed, 1);
+      assert.equal(snap.stats.cancelled, 1);
+      assert.equal(snap.notes.length, 1);
+      assert.equal(snap.latestCheckpoint.id, 'cp-v110-1');
+      assert.equal(fs.existsSync(path.join(dir, 'backups')), false, 'schema v2 file needs no migration backup');
+    });
+
     // -----------------------------------------------------------------------
     // 5. Real HTTP MCP Server E2E tests
     // -----------------------------------------------------------------------
@@ -1209,6 +1359,59 @@ async function main() {
       assert.ok(Array.isArray(ctx.activeTasks) && ctx.activeTasks.some((t) => t.toAi === 'gemini'));
       assert.ok(Array.isArray(ctx.sharedNotes) && ctx.sharedNotes.some((n) => n.key === 'e2e-note'));
       assert.ok(!/token/i.test(JSON.stringify(ctx)), 'get_handoff_context must not include token estimation fields');
+    });
+
+    await runTest('complete_task over HTTP MCP keeps a cancelled task closed and reports v1.2.0', async () => {
+      const health = JSON.parse((await httpRequest({ port: port1, reqPath: '/health' })).body);
+      assert.equal(health.version, '1.2.0');
+
+      const initRes = await mcpCall({
+        ...bearerCtx,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'verify-v12', version: '1.2.0' },
+        },
+      });
+      assert.equal(initRes.json?.result?.serverInfo?.version, '1.2.0');
+
+      const createRes = await callTool(bearerCtx, 'handoff_task', {
+        title: 'Task closed before completion',
+        fromAi: 'claude',
+        toAi: 'codex',
+        filesChanged: ['before.mjs'],
+      });
+      assert.ok(!createRes.isError, `handoff_task failed: ${extractText(createRes)}`);
+      const created = extractJson(createRes, 'handoff_task');
+
+      // Simulate desktop app closing the task as cancelled
+      const hubPath = path.join(tmpData, 'hub.json');
+      const hubData = JSON.parse(fs.readFileSync(hubPath, 'utf8'));
+      const target = hubData.tasks.find((t) => t.id === created.id);
+      assert.ok(target, 'created task must exist in hub.json');
+      target.status = 'cancelled';
+      fs.writeFileSync(hubPath, JSON.stringify(hubData, null, 2), 'utf8');
+
+      const completeRes = await callTool(bearerCtx, 'complete_task', {
+        id: created.id,
+        completedBy: 'codex',
+        resultSummary: 'Completed after user closed task',
+        filesChanged: ['after.mjs', 'before.mjs'],
+        nextHandoffTo: 'gemini',
+      });
+      assert.ok(!completeRes.isError, `complete_task failed: ${extractText(completeRes)}`);
+      const result = extractJson(completeRes, 'complete_task');
+      assert.equal(result.keptClosed, true);
+      assert.equal(result.followUpTask, null);
+      assert.equal(result.task.status, 'cancelled');
+      assert.equal(result.task.completedBy, 'codex');
+      assert.equal(result.task.resultSummary, 'Completed after user closed task');
+      assert.deepEqual(result.task.filesChanged, ['before.mjs', 'after.mjs']);
+      assert.ok(result.task.notes.some((n) => n.note === 'Kết quả gửi sau khi task đã đóng.'));
+
+      const cancelledList = extractJson(await callTool(bearerCtx, 'list_handoff_history', { status: 'cancelled' }), 'list_handoff_history');
+      assert.ok(cancelledList.tasks.some((t) => t.id === created.id));
     });
 
     await runTest('FS tools E2E over HTTP MCP (including read_image)', async () => {

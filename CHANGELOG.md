@@ -2,6 +2,21 @@
 
 All notable changes to **AI Handoff MCP** are documented in this file.
 
+## [1.2.0] - 2026-12-27
+
+### Added
+- **Windows toast notifications** when a task completes or fails (including when minimized to the tray). Each task notifies at most once; pre-existing terminal tasks on startup and user-closed (`cancelled`) tasks are suppressed. Toggleable via **Cài đặt → Chung → Thông báo Windows khi task xong hoặc lỗi** (`MCP_NOTIFICATIONS`, default enabled). Clicking a notification focuses the app and opens the task detail drawer (asking first before switching if the task belongs to another project).
+- **Task Detail slide-over drawer (`Chi tiết task`)**: clicking any task in **Việc đã gửi** shows task `#id`, AI giao / AI làm, status, timestamps, request details, result summary, modified files, and notes. Includes **Chuyển tiếp cho AI khác** (prefills without auto-sending, confirming before overwriting an existing draft) and **Đóng task** (with confirmation, `404`/`409` missing-task and project-mismatch protection, and stopping an actively running CLI when confirmed with `stopCli: true`).
+- **Late `complete_task` preservation**: completing a `cancelled` (user-closed) task keeps its status `cancelled` and excludes it from `done` stats, while preserving/appending `resultSummary`, merging `filesChanged`, and recording a note (*"Kết quả gửi sau khi task đã đóng."*).
+- **`last_commit` fallback in `Tình hình dự án`**: when the Git working tree is clean, both the UI and handoff prompts explicitly label the files as **`File trong commit mới nhất`** (instead of `File vừa thay đổi`) and omit those already-committed files from the task's `filesChanged`.
+
+### Changed
+- **Flat dark UI redesign (`desktop-rust/ui/index.html`)**: zero glow shadows, unified 5-size typography / 3-radius / 4px-spacing design system, inline SVG icons (zero emojis), zero inline `on*` handlers, zero external CDN assets.
+- **Layout**: on wide screens (`> 1024px`), **Tình hình dự án** sits at the top (checkpoint summary collapsed to 3 lines with **Xem thêm / Thu gọn**; decisions and open issues as bullet lists) with a 2-column grid below (**Chuyển việc cho AI khác** left, **Việc đã gửi** right with filter chips). On narrow windows (`<= 1024px`), it collapses to one column with **Chuyển việc cho AI khác** on top.
+- **Honest task statuses**: `pending` now displays as **Chưa có phản hồi** (never guessing "Đang làm"). **Cài đặt** now includes a dedicated **Chung** tab for notifications, Windows autostart, and Local MCP autostart.
+- **Visibility-aware polling**: refreshes every `2.5s` when visible and `30s` when hidden (immediately refreshing on focus). Task detail drawer skips unnecessary re-renders when task fields are unchanged so text selection is preserved.
+- **Headless notifications suppressed**: when running with `--headless` and without `AI_HANDOFF_TEST_NOTIFY_LOG`, Windows toast delivery is skipped so automated checks never emit real notifications or write the `AppUserModelId` registry key.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added

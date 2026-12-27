@@ -157,9 +157,12 @@ Google đã ngừng Gemini CLI cho tài khoản cá nhân từ 18/6/2026. Nếu 
 
 ## 3. Quy trình làm việc hàng ngày (Checkpoint + Đổi AI tự do)
 
-### Phần 1 — Ca làm việc hiện tại
-- Tự động nhận diện **Git branch** + danh sách **File vừa thay đổi** (`M`/`A`/`D`/`R`/`?` và xem **diff rút gọn**), hoặc danh sách file mới sửa gần đây đối với thư mục thường.
-- Bấm **`🔄 Quét lại`** bất cứ lúc nào sau khi sửa code.
+Trên cửa sổ rộng (`> 1024px`), **Tình hình dự án** nằm ở trên cùng, bên dưới chia 2 cột: **Chuyển việc cho AI khác** bên trái và **Việc đã gửi** bên phải. Khi thu hẹp cửa sổ (`<= 1024px`), giao diện tự dồn thành 1 cột và đưa **Chuyển việc cho AI khác** lên trên cùng.
+
+### Phần 1 — Tình hình dự án
+- Tự động nhận diện **Git branch** + danh sách **File vừa thay đổi** (`M`/`A`/`D`/`R`/`?` và xem **diff rút gọn**), hoặc danh sách file mới sửa gần đây đối với thư mục thường. Khi working tree sạch, app tự hiển thị các file từ **commit mới nhất** (`last_commit`).
+- **Checkpoint mới nhất** mặc định rút gọn 3 dòng cho gọn mắt; bấm **`Xem thêm` / `Thu gọn`** để xem đầy đủ tóm tắt, danh sách **Quyết định**, **Vấn đề mở** và **Bước tiếp**.
+- Bấm **`Quét lại`** bất cứ lúc nào sau khi sửa code.
 - **Lưu Checkpoint trước khi đổi AI:** chỉ cần nhắn AI đang làm:
   > **“Lưu checkpoint lại”**
   AI sẽ gọi tool MCP `save_checkpoint` để lưu tóm tắt, các quyết định, vấn đề đang mở và bước tiếp theo (hiển thị ngay trong app và trong file `data/HANDOFF.md`).
@@ -194,15 +197,21 @@ Dòng chữ cạnh nút luôn cho biết bấm xong thì app làm gì và bạn 
 - Thẻ **Gemini / Antigravity** mở Antigravity; nếu máy chưa cài thì mở Antigravity IDE, rồi tới app Gemini. CLI của thẻ này là `agy`, hoặc `gemini` nếu máy chưa có `agy`.
 - **`🖼 Đính kèm ảnh`**: ảnh cần nằm trong dự án hoặc thư mục đã cấp thêm quyền. App báo ngay ảnh nào AI không đọc được và không tự mở quyền cho thư mục chứa ảnh.
 
-Mỗi lần chuyển tạo **một task**. Trạng thái hiện ở **Bàn giao gần đây**:
+Mỗi lần chuyển tạo **một task**. Danh sách và bộ lọc (`Tất cả`, `Chưa có phản hồi`, `Xong`, `Lỗi`, `Đã đóng`) nằm ở cột **Việc đã gửi**:
 
 | Trạng thái | Ý nghĩa |
 | --- | --- |
-| Chờ nhận | Đã mở app của AI hoặc đã gửi vào chat, AI chưa nhận hoặc chưa báo xong qua MCP |
+| Chưa có phản hồi | Đã mở app của AI hoặc đã gửi vào chat, AI chưa gọi `complete_task` hoặc chưa bắt đầu |
 | Đang làm | CLI đang chạy, hoặc AI đã nhận task |
 | Xong | CLI kết thúc tốt, hoặc AI gọi `complete_task` |
-| Lỗi | CLI lỗi, quá thời gian, hoặc không mở được App lẫn CLI (rê chuột để xem lý do) |
-| Đã dừng | Bạn bấm **Dừng** hoặc thoát app khi CLI đang chạy |
+| Lỗi | CLI lỗi, quá thời gian, hoặc không mở được App lẫn CLI |
+| Đã đóng | Bạn đã bấm **Đóng task**, hoặc dừng CLI đang chạy. Không tính là hoàn thành; nếu AI gửi kết quả muộn sau đó, kết quả vẫn được giữ lại và ghi chú thêm |
+
+Bấm vào bất kỳ task nào để mở ngăn kéo **Chi tiết task**:
+
+- Xem AI giao / AI làm, trạng thái, thời gian, nội dung yêu cầu, tóm tắt kết quả, file đã sửa và ghi chú.
+- **`Chuyển tiếp cho AI khác`**: điền sẵn `Tiếp từ task #<id>:` kèm tóm tắt vào ô nhập mà **không tự gửi**, để bạn chỉnh lại rồi gửi tiếp.
+- **`Đóng task`**: hỏi xác nhận trước khi đóng. Khi task xong hoặc lỗi (không phải đã đóng), app có thể gửi thông báo Windows; bấm vào thông báo để mở thẳng chi tiết task (nếu thuộc dự án khác, app sẽ hỏi trước khi đổi dự án).
 
 ---
 
@@ -216,10 +225,13 @@ Bấm **`📜 Audit Log`** ngay trên thanh trên cùng để mở ngăn kéo ri
 
 ---
 
-## 5. Cài đặt & Bảo mật (`⚙ Cài đặt`)
+## 5. Cài đặt & Bảo mật (`Cài đặt`)
 
-- **Khởi động cùng Windows (chạy ngầm):** tắt cho tới khi bạn bật. Khi bật, app đăng ký `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AIHandoffMCP` với tham số `--minimized`. Nếu bạn dời thư mục app, hãy bật lại ở chỗ mới.
-- **Tự bật Local MCP khi mở app:** tự khởi chạy server ngay khi đã có thư mục dự án hợp lệ.
+- **Tab `Chung`:**
+  - **Thông báo Windows khi task xong hoặc lỗi** (`MCP_NOTIFICATIONS`, mặc định bật): hiện cả khi thu gọn xuống khay hệ thống; mỗi task chỉ báo một lần và không báo lại task cũ khi mở lại app.
+  - **Khởi động cùng Windows (chạy ngầm):** tắt cho tới khi bạn bật. Khi bật, app đăng ký `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AIHandoffMCP` với tham số `--minimized`. Nếu bạn dời thư mục app, hãy bật lại ở chỗ mới.
+  - **Tự bật Local MCP khi mở app:** tự khởi chạy server ngay khi đã có thư mục dự án hợp lệ.
+  - Nút nhanh **Quét lại App & CLI** và **Tạo lối tắt Desktop**.
 - **Tab `Local MCP`:** bật/dừng/khởi động lại server, mở Dashboard, đổi Bearer Key, sao chép cấu hình cho từng ứng dụng AI.
 - **Tab `Bảo mật & Thư mục`:**
   - Thư mục cấp thêm quyền, quyền Shell và mức chi tiết của Audit Log có hiệu lực ngay.
@@ -294,5 +306,6 @@ Bạn cũng có thể mở `http://127.0.0.1:8123/dashboard` rồi nhập Bearer
 1. Trong **`⚙ Cài đặt`**, tắt **Khởi động cùng Windows**. Ở tab **`Local MCP`**, tắt **Gửi thẳng vào chat Antigravity** để app gỡ plugin của nó.
 2. Thoát hẳn app (biểu tượng ở khay hệ thống → **Thoát hẳn**), rồi xóa thư mục app. Thư mục `data` trong đó chứa toàn bộ lịch sử bàn giao.
 3. Trong cấu hình của từng ứng dụng AI đã kết nối (mục 2), xóa mục `ai-handoff`.
+4. (Tùy chọn) Xóa khóa registry dùng cho thông báo Windows bằng PowerShell: `reg delete "HKCU\Software\Classes\AppUserModelId\Duc1011.AIHandoffMCP" /f`.
 
 Nâng cấp từ v1.0.0: xem [README](./README.md#nâng-cấp-từ-v100). Phần gửi thẳng vào chat dựa trên [Ui_Nexus_Agent](https://github.com/khangvicky/Ui_Nexus_Agent) của vuKhang (khangvicky), xem [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).

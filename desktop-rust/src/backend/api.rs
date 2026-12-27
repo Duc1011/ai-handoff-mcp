@@ -1,14 +1,14 @@
 //! Local HTTP API behind the app's window. Reachable only from this computer, and only with the
 //! key that is placed in the page at every launch.
 
-use super::{internal, valid_active_project, ApiError, ApiResult, AppEvent, Backend};
+use super::{internal, valid_active_project, ApiError, ApiResult, AppEvent, Backend, PendingOpenTask};
 use crate::access;
 use crate::autostart;
 use crate::connect::{self, Folders};
 use crate::env_config::{
     canonical_clean_dir, generate_key, has_forwarding_header, strip_quotes, unique_paths, validate_app_token, EnvConfig,
 };
-use crate::hub::CreateTaskInput;
+use crate::hub::{CreateTaskInput, Ending};
 use crate::pipeline::StartPipelineRequest;
 use crate::project::{folder_name, is_same_or_inside, same_project};
 use crate::router;
@@ -165,6 +165,19 @@ impl Backend {
             (self.notify)(AppEvent::FocusWindow);
             return respond_json(req, Ok(json!({ "ok": true })));
         }
+        // Toast click callback: accept X-Focus-Token (from toast helper) or X-App-Token (from UI/tests).
+        if method == Method::Post && path == "/api/notify/open" {
+            let valid_focus = validate_app_token(header(&req, "x-focus-token"), &self.focus_token);
+            let valid_app = validate_app_token(header(&req, "x-app-token"), &self.app_token);
+            if !valid_focus && !valid_app {
+                return respond_json::<Value>(
+                    req,
+                    Err((403, "Forbidden: invalid or missing X-Focus-Token or X-App-Token.".to_string())),
+                );
+            }
+            let result = read_json_body(&mut req).and_then(|body| self.notify_open(&body));
+            return respond_json(req, result);
+        }
         if path.starts_with("/api/") && !validate_app_token(header(&req, "x-app-token"), &self.app_token) {
             return respond_json::<Value>(req, Err((403, "Forbidden: invalid or missing X-App-Token.".to_string())));
         }
@@ -253,6 +266,12 @@ impl Backend {
                     })
                     .map_err(internal)?;
                 Ok(json!({ "ok": true, "task": task }))
+            }
+            "/api/hub/task/close" => self.close_task(body),
+            "/api/notifications" => self.set_notifications(body),
+            "/api/notify/ack" => {
+                self.lock().pending_open_task = None;
+                Ok(json!({ "ok": true }))
             }
             "/api/hub/note" => {
                 let (_, project) = self.open_project()?;
@@ -404,11 +423,18 @@ impl Backend {
             cfg.shell_enabled = flag(body, "shellEnabled").unwrap_or(cfg.shell_enabled);
             cfg.audit_detail = flag(body, "auditDetail").unwrap_or(cfg.audit_detail);
             cfg.autostart_server = flag(body, "autostartServer").unwrap_or(cfg.autostart_server);
+            if let Some(enabled) = flag(body, "notificationsEnabled") {
+                cfg.notifications_enabled = enabled;
+            }
             if let Some(order) = order(body) {
                 cfg.fallback_order = router::parse_fallback_order(Some(&order));
             }
             Ok(())
         })?;
+
+        if let Some(enabled) = flag(body, "notificationsEnabled") {
+            self.notify_watcher.set_enabled(enabled);
+        }
 
         let restarted = flag(body, "restart").unwrap_or(false) && self.is_server_active();
         if restarted {
@@ -501,6 +527,101 @@ impl Backend {
             .collect())
     }
 
+    fn notify_open(&self, body: &Value) -> ApiResult {
+        let task_id = parse_task_id(body, "taskId")?;
+        let project_dir = text(body, "projectDir").to_string();
+        self.lock().pending_open_task = Some(PendingOpenTask { id: task_id, project_dir });
+        (self.notify)(AppEvent::FocusWindow);
+        Ok(json!({ "ok": true }))
+    }
+
+    fn set_notifications(&self, body: &Value) -> ApiResult {
+        let Some(enabled) = flag(body, "enabled") else {
+            return Err((400, "Thiếu trường enabled (true/false).".to_string()));
+        };
+        self.change_config(false, |cfg| {
+            cfg.notifications_enabled = enabled;
+            Ok(())
+        })?;
+        self.notify_watcher.set_enabled(enabled);
+        Ok(json!({ "ok": true, "notificationsEnabled": enabled }))
+    }
+
+    fn close_task(&self, body: &Value) -> ApiResult {
+        let id = parse_task_id(body, "id")?;
+        let (_, project) = self.open_project()?;
+        let shown = text(body, "projectDir");
+        if shown.is_empty() {
+            return Err((400, "Thiếu trường projectDir.".to_string()));
+        }
+        if !same_project(shown, &project) {
+            return Err((
+                409,
+                format!(
+                    "Dự án đang mở đã đổi sang {}, nên app chưa đóng task. Hãy xem lại rồi thử lần nữa.",
+                    folder_name(&project)
+                ),
+            ));
+        }
+
+        // Verify the task exists and belongs to the open project before touching anything.
+        let target = self
+            .hub
+            .all_tasks()
+            .map_err(internal)?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| (404, format!("Không tìm thấy task #{}.", id)))?;
+        if !same_project(&target.project_dir, &project) {
+            return Err((
+                409,
+                format!("Task #{} không thuộc dự án đang mở.", id),
+            ));
+        }
+
+        // If a CLI run is actively executing this task, require explicit stopCli confirmation.
+        let pl = self.pipeline.snapshot().pipeline;
+        let cli_running_for_task = pl.status == "running"
+            && (pl.steps.iter().any(|s| s.task_id == Some(id) && s.status == "running")
+                || (target.status == "in_progress"
+                    && target.run_id.is_some()
+                    && target.run_id == pl.run_id));
+        if cli_running_for_task {
+            if flag(body, "stopCli") != Some(true) {
+                return Err((
+                    409,
+                    format!(
+                        "Task #{} đang chạy CLI. Xác nhận dừng luôn CLI để đóng task.",
+                        id
+                    ),
+                ));
+            }
+            self.pipeline.stop_and_wait(Duration::from_secs(5));
+        }
+
+        let reason = text(body, "reason");
+        let reason = if reason.is_empty() {
+            "Người dùng đã đóng task."
+        } else {
+            reason
+        };
+        let task = self
+            .hub
+            .end_task(id, "user", Ending::Cancelled, reason)
+            .map_err(|err| {
+                if err.starts_with("Không tìm thấy task #") {
+                    (404, err)
+                } else {
+                    internal(err)
+                }
+            })?;
+        // Only suppress after the task actually ended as cancelled (never if close failed or it raced to done).
+        if task.status == "cancelled" {
+            self.notify_watcher.mark_suppressed(id);
+        }
+        Ok(json!({ "ok": true, "task": task, "stoppedCli": cli_running_for_task }))
+    }
+
     /// The open project, for something that the user confirmed in the window. The window may have asked while
     /// another project was open (`projectDir`), and then it must not happen to this one.
     pub(super) fn shown_project(&self, body: &Value) -> Result<(EnvConfig, String), ApiError> {
@@ -552,6 +673,17 @@ impl Backend {
 }
 
 /// Folders granted on top of the project: they must exist, and must not repeat the project itself.
+fn parse_task_id(body: &Value, key: &str) -> Result<u64, ApiError> {
+    let parsed = body.get(key).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    match parsed {
+        Some(id) if id >= 1 => Ok(id),
+        _ => Err((400, format!("{} phải là số nguyên dương.", key))),
+    }
+}
+
 fn checked_extra_roots(dirs: Vec<String>, current: &[String], project: Option<&str>) -> Result<Vec<String>, ApiError> {
     let mut checked = Vec::new();
     for dir in unique_paths(dirs) {
@@ -615,5 +747,14 @@ mod tests {
         assert!(checked_extra_roots(vec![path("gone")], &[], Some(&project)).is_err());
         // A folder granted earlier may be on a drive that is not connected right now.
         assert_eq!(checked_extra_roots(vec![path("gone")], &[path("gone")], None).unwrap(), vec![path("gone")]);
+    }
+
+    #[test]
+    fn parse_task_id_accepts_positive_integers_only() {
+        assert_eq!(parse_task_id(&json!({ "id": 12 }), "id"), Ok(12));
+        assert_eq!(parse_task_id(&json!({ "taskId": " 7 " }), "taskId"), Ok(7));
+        for bad in [json!({}), json!({ "id": 0 }), json!({ "id": -1 }), json!({ "id": "abc" }), json!({ "id": 1.5 })] {
+            assert!(parse_task_id(&bad, "id").is_err(), "{}", bad);
+        }
     }
 }

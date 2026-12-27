@@ -68,11 +68,30 @@ impl Backend {
             true => format!("[{}] {}", mode_label, folder_name(&project)),
             false => format!("[{}] {} — {}", mode_label, folder_name(&project), note),
         };
+        let is_uncommitted = !snapshot.is_git_repo || snapshot.change_source == "working_tree";
         let summary_done = [checkpoint.summary.as_str(), instruction]
             .into_iter()
             .find(|s| !s.trim().is_empty())
-            .map_or_else(|| format!("Auto-context ({} file)", snapshot.changed_files.len()), str::to_string);
-        let changed = snapshot.changed_files.iter().take(15).map(|f| f.path.clone());
+            .map_or_else(
+                || {
+                    if snapshot.change_source == "last_commit" {
+                        match snapshot.last_commit_ref.as_deref() {
+                            Some(r) if !r.trim().is_empty() => format!("Auto-context (commit mới nhất: {})", r.trim()),
+                            _ => "Auto-context (commit mới nhất)".to_string(),
+                        }
+                    } else {
+                        format!("Auto-context ({} file)", snapshot.changed_files.len())
+                    }
+                },
+                str::to_string,
+            );
+        // Never attribute files from an already-committed HEAD snapshot as uncommitted task changes.
+        let changed = snapshot
+            .changed_files
+            .iter()
+            .filter(|_| is_uncommitted)
+            .take(15)
+            .map(|f| f.path.clone());
         let next_steps = if instruction.is_empty() { mode_label } else { instruction };
         let task = self
             .hub

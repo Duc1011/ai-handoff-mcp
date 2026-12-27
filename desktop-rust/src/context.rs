@@ -51,6 +51,10 @@ pub struct ProjectContextSnapshot {
     pub project_dir: String,
     pub is_git_repo: bool,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub change_source: String,
+    #[serde(default)]
+    pub last_commit_ref: Option<String>,
     pub changed_files: Vec<ChangedFileEntry>,
     pub diff_stat: String,
     pub diff_excerpt: String,
@@ -258,7 +262,7 @@ fn scan_git_context(working_dir: &Path, project_dir: String, scanned_at: String)
     let unstaged_stat = run_git(working_dir, &["diff", "--stat"]).unwrap_or_default();
     let staged_stat = run_git(working_dir, &["diff", "--cached", "--stat"]).unwrap_or_default();
     let combined_stat = combine_sections(&unstaged_stat, &staged_stat, "# Staged");
-    let diff_stat = truncate_utf8_chars(&combined_stat, MAX_DIFF_STAT_CHARS, "\n... (stat rút gọn)");
+    let mut diff_stat = truncate_utf8_chars(&combined_stat, MAX_DIFF_STAT_CHARS, "\n... (stat rút gọn)");
 
     let mut unstaged_args = vec!["diff", "--unified=2", "--", "."];
     unstaged_args.extend_from_slice(DIFF_EXCLUDES);
@@ -269,12 +273,104 @@ fn scan_git_context(working_dir: &Path, project_dir: String, scanned_at: String)
     let staged_diff = run_git(working_dir, &staged_args).unwrap_or_default();
 
     let combined_diff = combine_sections(&unstaged_diff, &staged_diff, "# Staged diff");
-    let diff_excerpt = truncate_utf8_chars(&combined_diff, MAX_DIFF_EXCERPT_CHARS, "\n... (diff rút gọn)");
+    let mut diff_excerpt = truncate_utf8_chars(&combined_diff, MAX_DIFF_EXCERPT_CHARS, "\n... (diff rút gọn)");
+
+    let mut change_source = "working_tree".to_string();
+    let mut last_commit_ref: Option<String> = None;
+
+    if changed_files.is_empty() {
+        if let Some(meta_out) = run_git(working_dir, &["log", "-1", "--format=%h%x09%s", "HEAD"]) {
+            let trimmed = meta_out.trim();
+            if !trimmed.is_empty() {
+                let mut parts = trimmed.splitn(2, '\t');
+                let short_hash = parts.next().unwrap_or("").trim();
+                let subject = parts.next().unwrap_or("").trim();
+                if !short_hash.is_empty() {
+                    last_commit_ref = Some(if subject.is_empty() {
+                        short_hash.to_string()
+                    } else {
+                        format!("{} · {}", short_hash, subject)
+                    });
+                }
+            }
+        }
+
+        if let Some(tree_out) = run_git(
+            working_dir,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                "--root",
+                "HEAD",
+            ],
+        ) {
+            for line in tree_out.lines() {
+                if changed_files.len() >= MAX_GIT_CHANGED_FILES {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let cols: Vec<&str> = trimmed.split('\t').collect();
+                if cols.len() < 2 {
+                    continue;
+                }
+                let raw_status = cols[0].trim();
+                let status_char = raw_status.chars().next().unwrap_or('M');
+                let mapped_status = match status_char {
+                    'A' => "A",
+                    'D' => "D",
+                    'R' => "R",
+                    _ => "M",
+                };
+                let raw_path = if status_char == 'R' && cols.len() >= 3 {
+                    cols[2]
+                } else {
+                    cols[1]
+                };
+                let rel_path = normalize_rel_path(&unquote_git_path(raw_path));
+                if rel_path.is_empty() || should_skip_relative_path(&rel_path, GIT_SKIP_DIRS) {
+                    continue;
+                }
+                let full_path = working_dir.join(&rel_path);
+                let modified_at = file_modified_iso(&full_path);
+                changed_files.push(ChangedFileEntry {
+                    path: rel_path,
+                    status: mapped_status.to_string(),
+                    modified_at,
+                });
+            }
+        }
+
+        if !changed_files.is_empty() || last_commit_ref.is_some() {
+            change_source = "last_commit".to_string();
+            if diff_stat.is_empty() {
+                let commit_stat = run_git(working_dir, &["show", "--stat", "--format=", "HEAD"])
+                    .unwrap_or_default();
+                diff_stat = truncate_utf8_chars(&commit_stat, MAX_DIFF_STAT_CHARS, "\n... (stat rút gọn)");
+            }
+            if diff_excerpt.is_empty() {
+                let mut show_args = vec!["show", "--unified=2", "--format=", "HEAD", "--", "."];
+                show_args.extend_from_slice(DIFF_EXCLUDES);
+                let commit_diff = run_git(working_dir, &show_args).unwrap_or_default();
+                diff_excerpt = truncate_utf8_chars(&commit_diff, MAX_DIFF_EXCERPT_CHARS, "\n... (diff rút gọn)");
+            }
+        } else {
+            change_source = "empty".to_string();
+        }
+    }
 
     ProjectContextSnapshot {
         project_dir,
         is_git_repo: true,
         branch,
+        change_source,
+        last_commit_ref,
         changed_files,
         diff_stat,
         diff_excerpt,
@@ -340,7 +436,7 @@ fn scan_non_git_context(
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     files.truncate(MAX_NON_GIT_FILES);
 
-    let changed_files = files
+    let changed_files: Vec<ChangedFileEntry> = files
         .into_iter()
         .map(|(mtime, rel_path)| ChangedFileEntry {
             path: rel_path,
@@ -349,10 +445,18 @@ fn scan_non_git_context(
         })
         .collect();
 
+    let change_source = if changed_files.is_empty() {
+        "empty".to_string()
+    } else {
+        "recent_files".to_string()
+    };
+
     ProjectContextSnapshot {
         project_dir,
         is_git_repo: false,
         branch: None,
+        change_source,
+        last_commit_ref: None,
         changed_files,
         diff_stat: String::new(),
         diff_excerpt: String::new(),
@@ -369,6 +473,8 @@ pub fn scan_project_context(working_dir: &Path) -> ProjectContextSnapshot {
             project_dir,
             is_git_repo: false,
             branch: None,
+            change_source: "empty".to_string(),
+            last_commit_ref: None,
             changed_files: Vec::new(),
             diff_stat: String::new(),
             diff_excerpt: String::new(),
@@ -413,6 +519,58 @@ fn ai_display_name(target_ai: &str) -> String {
         "gemini" => "Gemini".to_string(),
         "" => "AI".to_string(),
         other => other.to_string(),
+    }
+}
+
+fn commit_short_hash(snapshot: &ProjectContextSnapshot) -> Option<&str> {
+    snapshot
+        .last_commit_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split('·').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn snapshot_files_label(snapshot: &ProjectContextSnapshot, markdown: bool) -> String {
+    if snapshot.is_git_repo && snapshot.change_source == "last_commit" {
+        let base = match commit_short_hash(snapshot) {
+            Some(hash) => format!("File trong commit mới nhất ({})", hash),
+            None => "File trong commit mới nhất".to_string(),
+        };
+        if markdown {
+            format!("## {}", base)
+        } else {
+            format!("{}:", base)
+        }
+    } else if snapshot.is_git_repo {
+        if markdown {
+            "## File thay đổi".to_string()
+        } else {
+            "File vừa thay đổi:".to_string()
+        }
+    } else if markdown {
+        "## File mới sửa gần đây".to_string()
+    } else {
+        "File mới sửa gần đây:".to_string()
+    }
+}
+
+fn snapshot_diff_heading(snapshot: &ProjectContextSnapshot, stat: bool) -> String {
+    if snapshot.is_git_repo && snapshot.change_source == "last_commit" {
+        let base = if stat {
+            "Tóm tắt diff commit mới nhất"
+        } else {
+            "Diff rút gọn commit mới nhất"
+        };
+        match commit_short_hash(snapshot) {
+            Some(hash) => format!("## {} ({})", base, hash),
+            None => format!("## {}", base),
+        }
+    } else if stat {
+        "## Tóm tắt diff".to_string()
+    } else {
+        "## Diff rút gọn".to_string()
     }
 }
 
@@ -501,12 +659,7 @@ pub fn build_switch_prompt(
         }
 
         if !snapshot.changed_files.is_empty() {
-            let label = if snapshot.is_git_repo {
-                "File vừa thay đổi:"
-            } else {
-                "File mới sửa gần đây:"
-            };
-            lines.push(label.to_string());
+            lines.push(snapshot_files_label(snapshot, false));
             for entry in snapshot.changed_files.iter().take(15) {
                 lines.push(format!("- [{}] {}", entry.status, entry.path));
             }
@@ -604,12 +757,7 @@ pub fn build_switch_prompt(
     }
 
     if !snapshot.changed_files.is_empty() {
-        let title = if snapshot.is_git_repo {
-            "## File thay đổi"
-        } else {
-            "## File mới sửa gần đây"
-        };
-        let mut file_lines = vec![title.to_string()];
+        let mut file_lines = vec![snapshot_files_label(snapshot, true)];
         for entry in &snapshot.changed_files {
             file_lines.push(format!("- [{}] {}", entry.status, entry.path));
         }
@@ -618,14 +766,16 @@ pub fn build_switch_prompt(
 
     if !snapshot.diff_stat.trim().is_empty() {
         sections.push(format!(
-            "## Tóm tắt diff\n```\n{}\n```",
+            "{}\n```\n{}\n```",
+            snapshot_diff_heading(snapshot, true),
             snapshot.diff_stat.trim_end()
         ));
     }
 
     if !snapshot.diff_excerpt.trim().is_empty() {
         sections.push(format!(
-            "## Diff rút gọn\n```diff\n{}\n```",
+            "{}\n```diff\n{}\n```",
+            snapshot_diff_heading(snapshot, false),
             snapshot.diff_excerpt.trim_end()
         ));
     }
@@ -790,6 +940,8 @@ mod tests {
             project_dir: "C:\\demo\\app".to_string(),
             is_git_repo: true,
             branch: Some("main".to_string()),
+            change_source: "working_tree".to_string(),
+            last_commit_ref: None,
             changed_files: vec![ChangedFileEntry {
                 path: "src/main.rs".to_string(),
                 status: "M".to_string(),
@@ -853,6 +1005,8 @@ mod tests {
             project_dir: "C:\\demo\\repo".to_string(),
             is_git_repo: true,
             branch: Some("feat/ctx".to_string()),
+            change_source: "working_tree".to_string(),
+            last_commit_ref: None,
             changed_files: vec![
                 ChangedFileEntry {
                     path: "src/lib.rs".to_string(),
@@ -959,5 +1113,77 @@ mod tests {
         assert!(should_skip_relative_path("desktop-rust/target/debug/x.exe", GIT_SKIP_DIRS));
         assert!(should_skip_relative_path("bin/tool.exe", GIT_SKIP_DIRS));
         assert!(!should_skip_relative_path("desktop-rust/src/context.rs", GIT_SKIP_DIRS));
+    }
+
+    #[test]
+    fn clean_git_repo_falls_back_to_last_commit() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ai_handoff_ctx_head_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(&temp_dir).args(args).stdin(Stdio::null());
+            hide_window(&mut cmd);
+            let out = cmd.output().expect("git command should run");
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["config", "user.email", "test@example.com"]);
+        fs::write(temp_dir.join("hello.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        git(&["add", "hello.rs"]);
+        git(&["commit", "-m", "Add hello.rs"]);
+
+        let snap = scan_project_context(&temp_dir);
+        assert!(snap.is_git_repo);
+        assert_eq!(snap.change_source, "last_commit");
+        assert!(snap.last_commit_ref.as_deref().unwrap_or("").contains("Add hello.rs"));
+        assert!(snap.changed_files.iter().any(|f| f.path == "hello.rs" && f.status == "A"));
+        assert!(snap.diff_excerpt.contains("println!(\"hi\")"));
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.to_lowercase().contains("token"));
+
+        let mcp_prompt = build_switch_prompt(
+            "claude",
+            "review",
+            "mcp",
+            &snap,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            "",
+            &[],
+            Some(9),
+        );
+        assert!(mcp_prompt.contains("File trong commit mới nhất ("));
+        assert!(!mcp_prompt.contains("File vừa thay đổi"));
+
+        let full_prompt = build_switch_prompt(
+            "claude",
+            "review",
+            "full",
+            &snap,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            "",
+            &[],
+            None,
+        );
+        assert!(full_prompt.contains("## File trong commit mới nhất ("));
+        assert!(full_prompt.contains("## Tóm tắt diff commit mới nhất ("));
+        assert!(full_prompt.contains("## Diff rút gọn commit mới nhất ("));
+        assert!(!full_prompt.contains("## File thay đổi"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

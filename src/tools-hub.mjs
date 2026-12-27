@@ -139,7 +139,7 @@ export function registerHubTools(server, { hubStore, audit, config }) {
 
   hubTool(
     'complete_task',
-    'Mark a task as done with result summary and changed files. Optionally pass nextHandoffTo to automatically chain a follow-up pending task to another AI.',
+    'Mark a task as done with result summary and changed files. Optionally pass nextHandoffTo to automatically chain a follow-up pending task to another AI. If the user already closed (cancelled) the task, it stays cancelled while still saving the result, filesChanged, and a note (returns keptClosed: true and followUpTask: null).',
     {
       id: TASK_ID,
       completedBy: z.string().min(1).describe('AI name completing the task'),

@@ -587,10 +587,30 @@ export function createHubStore(dataDir) {
       return change((state) => {
         const task = requireTask(state, id, projectDir);
         const now = nowIso();
-        const finisher = normalizeAiName(completedBy, task.toAi || 'unknown');
+        const hasCompletedBy = Boolean(trimmed(completedBy));
+        const finisher = normalizeAiName(completedBy, normalizeAiName(task.toAi, 'ai'));
+        if (task.status === 'cancelled') {
+          const incomingSummary = trimmed(resultSummary);
+          const existingSummary = trimmed(task.resultSummary);
+          const mergedSummary = !incomingSummary
+            ? task.resultSummary
+            : !existingSummary || existingSummary === incomingSummary
+              ? incomingSummary
+              : `${existingSummary}\n\n${incomingSummary}`;
+          Object.assign(task, {
+            completedBy: hasCompletedBy ? finisher : task.completedBy,
+            resultSummary: mergedSummary,
+            filesChanged: normalizeFilesChanged([...task.filesChanged, ...normalizeFilesChanged(filesChanged)]),
+            updatedAt: now,
+          });
+          task.notes.push({ author: finisher, note: 'Kết quả gửi sau khi task đã đóng.', ts: now });
+          return { task, followUpTask: null, keptClosed: true };
+        }
+
+        const doneBy = normalizeAiName(completedBy, task.toAi || 'unknown');
         Object.assign(task, {
           status: 'done',
-          completedBy: finisher,
+          completedBy: doneBy,
           resultSummary: trimmed(resultSummary),
           filesChanged: normalizeFilesChanged([...task.filesChanged, ...normalizeFilesChanged(filesChanged)]),
           completedAt: now,
@@ -601,7 +621,7 @@ export function createHubStore(dataDir) {
         const followUpTask = trimmed(next?.toAi)
           ? addTask(state, {
               title: next.title || `Follow-up: ${task.title}`,
-              fromAi: finisher,
+              fromAi: doneBy,
               toAi: next.toAi,
               summaryDone: next.summaryDone ?? (task.resultSummary || task.summaryDone),
               filesChanged: [...task.filesChanged, ...normalizeFilesChanged(next.filesChanged)],

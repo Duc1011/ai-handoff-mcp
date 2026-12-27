@@ -1,6 +1,6 @@
 [package]
 name = "ai-handoff-mcp-app"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "AI Handoff MCP — Native Windows Desktop App with System Tray"
 
@@ -31,6 +31,16 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+] }
+# Already in Cargo.lock (via tao/wry/tray-icon); used directly for native WinRT Toast notifications.
+windows = { version = "0.58", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
 ] }
 
 [profile.release]

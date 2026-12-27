@@ -23,7 +23,7 @@ const FORWARDING_HEADERS: [&str; 4] = [
     "forwarded",
 ];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EnvConfig {
     pub port: u16,
     pub active_project: Option<String>,
@@ -40,8 +40,31 @@ pub struct EnvConfig {
     pub data_dir_env: String,
     pub fallback_order: Vec<String>,
     pub autostart_server: bool,
+    pub notifications_enabled: bool,
     /// Settings this app does not manage, written back unchanged.
     pub other: BTreeMap<String, String>,
+}
+
+impl Default for EnvConfig {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            active_project: None,
+            extra_roots: Vec::new(),
+            recent_projects: Vec::new(),
+            denied_paths: Vec::new(),
+            shell_enabled: false,
+            audit_detail: false,
+            command_timeout: 0,
+            max_output: 0,
+            api_key: String::new(),
+            data_dir_env: String::new(),
+            fallback_order: Vec::new(),
+            autostart_server: false,
+            notifications_enabled: true,
+            other: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +83,7 @@ pub struct PublicConfig {
     pub api_key: String,
     pub fallback_order: Vec<String>,
     pub autostart_server: bool,
+    pub notifications_enabled: bool,
 }
 
 /// What changed when settings from v1.0.0 were upgraded, shown once in the app.
@@ -127,6 +151,7 @@ impl EnvConfig {
             api_key: self.api_key.clone(),
             fallback_order: self.fallback_order.clone(),
             autostart_server: self.autostart_server,
+            notifications_enabled: self.notifications_enabled,
         }
     }
 }
@@ -315,11 +340,11 @@ pub fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-const MANAGED_KEYS: [&str; 20] = [
+const MANAGED_KEYS: [&str; 21] = [
     "MCP_TRANSPORT", "PORT", "MCP_PORT", "MCP_HOST", "MCP_API_KEY", "MCP_NO_AUTH", "MCP_ACTIVE_PROJECT",
     "MCP_EXTRA_ROOTS", "MCP_ALLOWED_ROOTS", "MCP_RECENT_PROJECTS", "MCP_DENY_PATHS", "MCP_ENABLE_SHELL",
     "MCP_COMMAND_TIMEOUT", "MCP_MAX_OUTPUT", "MCP_AUDIT_DETAIL", "MCP_FALLBACK_ORDER", "MCP_AUTOSTART_SERVER",
-    "MCP_AUTOSTART_INITIALIZED", "MCP_DATA_DIR", "MCP_CONFIG_VERSION",
+    "MCP_AUTOSTART_INITIALIZED", "MCP_NOTIFICATIONS", "MCP_DATA_DIR", "MCP_CONFIG_VERSION",
 ];
 
 pub fn serialize_env_config(env_file: &Path, cfg: &EnvConfig) -> String {
@@ -365,6 +390,7 @@ pub fn serialize_env_config(env_file: &Path, cfg: &EnvConfig) -> String {
             crate::router::parse_fallback_order(Some(&cfg.fallback_order.join(","))).join(",")
         ),
         format!("MCP_AUTOSTART_SERVER={}", cfg.autostart_server),
+        format!("MCP_NOTIFICATIONS={}", cfg.notifications_enabled),
         "# Giữ lại để v1.0.0 không tự đăng ký khởi động cùng Windows".to_string(),
         "MCP_AUTOSTART_INITIALIZED=true".to_string(),
         format!("MCP_CONFIG_VERSION={}", CONFIG_VERSION),
@@ -433,6 +459,7 @@ fn config_from_map(env_file: &Path, map: BTreeMap<String, String>) -> EnvConfig 
         data_dir_env: get("MCP_DATA_DIR").map(|s| s.trim().to_string()).unwrap_or_default(),
         fallback_order: crate::router::parse_fallback_order(get("MCP_FALLBACK_ORDER")),
         autostart_server: parse_bool(get("MCP_AUTOSTART_SERVER"), true),
+        notifications_enabled: parse_bool(get("MCP_NOTIFICATIONS"), true),
         other: map
             .iter()
             .filter(|(k, _)| !MANAGED_KEYS.contains(&k.as_str()))
@@ -604,6 +631,7 @@ mod tests {
             data_dir_env: r"C:\Users\ADMIN\data".to_string(),
             fallback_order: strings(&["cli", "app"]),
             autostart_server: false,
+            notifications_enabled: false,
             other: BTreeMap::from([("MCP_SHELL_ENV_ALLOW".to_string(), "FOO,BAR".to_string())]),
         };
 
@@ -617,12 +645,24 @@ mod tests {
         assert_eq!(back.extra_roots, cfg.extra_roots);
         assert_eq!(back.recent_projects, cfg.recent_projects);
         assert_eq!(back.denied_paths, strings(&[r"C:\Users\ADMIN\AppData\ai-handoff\.env", r"C:\Users\ADMIN\.ssh"]));
-        assert!(back.shell_enabled && back.audit_detail && !back.autostart_server);
+        assert!(back.shell_enabled && back.audit_detail && !back.autostart_server && !back.notifications_enabled);
+        assert_eq!(back.to_public().notifications_enabled, false);
         assert_eq!((back.command_timeout, back.max_output), (45_000, 2_097_152));
         assert_eq!(back.api_key, "api_secret_key");
         assert_eq!(back.data_dir_env, cfg.data_dir_env);
         assert_eq!(back.fallback_order, strings(&["cli", "app"]));
         assert_eq!(back.other, cfg.other);
+    }
+
+    #[test]
+    fn v1_1_0_env_without_notifications_key_defaults_to_enabled() {
+        let env_file = PathBuf::from(r"C:\app\.env");
+        let v110 = "PORT=8123\nMCP_API_KEY=secret_key\nMCP_CONFIG_VERSION=2\n";
+        let cfg = reread(&env_file, v110);
+        assert!(cfg.notifications_enabled);
+        assert!(cfg.to_public().notifications_enabled);
+        let pub_json = serde_json::to_value(cfg.to_public()).unwrap();
+        assert_eq!(pub_json["notificationsEnabled"], serde_json::json!(true));
     }
 
     #[test]

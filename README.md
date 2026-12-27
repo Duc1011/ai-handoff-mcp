@@ -18,7 +18,10 @@ Server chỉ nghe trên máy bạn (`http://127.0.0.1:8123/mcp`). Lịch sử b�
 - **Checkpoint**: AI lưu trạng thái ca làm việc (`save_checkpoint`) để AI kế tiếp nắm bối cảnh bằng một lệnh (`get_handoff_context`).
 - **Audit Log**: Theo dõi mọi tool MCP mà AI đã gọi: thời gian, trạng thái, đường dẫn. Nội dung lệnh và đoạn mã chỉ được lưu khi bạn bật.
 - **Mỗi dự án một phạm vi**: AI chỉ truy cập được dự án đang mở. Task, checkpoint, ghi chú và tóm tắt của dự án này không lẫn sang dự án khác.
-- **Quét bối cảnh Git / file**: Nhận diện branch, file thay đổi và diff rút gọn, hoặc file mới sửa với thư mục thường.
+- **Quét bối cảnh Git / file**: Nhận diện branch, file thay đổi và diff rút gọn; khi working tree sạch sẽ tự hiển thị thay đổi từ commit mới nhất (`last_commit`).
+- **Thông báo Windows**: Báo một lần khi task xong hoặc lỗi (kể cả khi thu gọn xuống khay hệ thống). Bấm vào thông báo để mở đúng chi tiết task; nếu task thuộc dự án khác, app hỏi trước khi đổi dự án. Bật/tắt trong **Cài đặt → Chung**.
+- **Chi tiết task, chuyển tiếp & đóng task**: Bấm vào task trong **Việc đã gửi** để xem kết quả, file đã sửa, ghi chú; **Chuyển tiếp cho AI khác** (điền sẵn, không tự gửi) hoặc **Đóng task**. Kết quả AI gửi muộn sau khi đã đóng vẫn được giữ lại mà không tự mở lại task.
+- **Giao diện tối phẳng (v1.2.0)**: Màn hình rộng đặt **Tình hình dự án** ở trên (checkpoint rút gọn 3 dòng kèm nút **Xem thêm / Thu gọn**), bên dưới chia 2 cột (**Chuyển việc cho AI khác** bên trái, **Việc đã gửi** kèm bộ lọc bên phải). Cửa sổ hẹp tự dồn 1 cột và đưa khung chuyển việc lên trên cùng.
 - **Đính kèm ảnh**: Báo ngay khi chọn nếu AI không đọc được ảnh, ví dụ ảnh nằm ngoài thư mục dự án.
 - **Pipeline CLI nhiều bước**: Chạy chuỗi `claude`, `codex`, `agy` có giới hạn bước, timeout và nút dừng.
 - **Dashboard Kanban**: Mở từ **Cài đặt → Local MCP → Mở Dashboard**.
