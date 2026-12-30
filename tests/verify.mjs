@@ -621,7 +621,7 @@ async function main() {
       const sb = createSandbox({
         allowedRoots: [app], deniedPaths: [], envFile: path.join(app, '.env'), dataDir: path.join(app, 'data'),
       });
-      for (const rel of ['data/hub.json', 'data/HANDOFF.md', 'data/new.txt', '.env', '.env.backup.2026-12-23T00-00-00-000Z']) {
+      for (const rel of ['data/hub.json', 'data/HANDOFF.md', 'data/upgrade-notice.json', 'data/new.txt', '.env', '.env.backup.2026-12-23T00-00-00-000Z']) {
         assert.throws(() => sb.assertAllowedPath(path.join(app, rel)), (err) => err.code === 'PATH_DENIED', rel);
       }
       sb.assertAllowedPath(path.join(app, 'src', 'x.js'));
@@ -631,6 +631,14 @@ async function main() {
       for (const [folder, holdsProject] of [[app, true], [tmpBase, true], [path.join(app, 'src'), false]]) {
         assert.equal(sb.containsRoot(folder), holdsProject, folder);
       }
+
+      // Orphan .env.backup.* (even after .env itself is gone) still blocks deleting/moving its folder.
+      const orphanDir = path.join(tmpBase, 'orphan-env-backup');
+      fs.mkdirSync(orphanDir, { recursive: true });
+      fs.writeFileSync(path.join(orphanDir, '.env.backup.2026-12-30T00-00-00-000Z'), 'MCP_API_KEY=secret\n');
+      const orphanSb = createSandbox({ allowedRoots: [tmpBase], deniedPaths: [], envFile: path.join(orphanDir, '.env') });
+      assert.equal(orphanSb.containsDenied(orphanDir), true, 'orphan .env.backup.* must block folder delete/move');
+      assert.equal(orphanSb.containsDenied(path.join(app, 'src')), false, 'unrelated folder stays deletable');
     });
 
     // -----------------------------------------------------------------------
@@ -974,6 +982,22 @@ async function main() {
         assert.equal(resolveProject(requested, open), link, `asked for ${requested}`);
       }
       assert.throws(() => resolveProject(tmpSibling, open), (err) => err.code === 'PROJECT_NOT_OPEN');
+      const outside = fs.realpathSync.native(tmpSibling);
+      const alias = path.join(folder, 'other-project-link');
+      fs.symlinkSync(outside, alias, IS_WIN ? 'junction' : 'dir');
+      try {
+        for (const activeProject of ['', folder]) {
+          const config = { activeProject, allowedRoots: [folder] };
+          for (const request of [alias, path.join(alias, 'missing', 'child')]) {
+            assert.throws(() => resolveProject(request, config), { code: 'PROJECT_NOT_OPEN' });
+          }
+          assert.equal(resolveProject(alias, { activeProject, allowedRoots: [folder, outside] }), outside);
+          const next = path.join(folder, 'new-subfolder');
+          assert.equal(resolveProject(next, config), activeProject || next);
+        }
+      } finally {
+        fs.unlinkSync(alias);
+      }
     });
 
     await runTest('project names and HANDOFF.md follow the rules shared with the desktop app', async () => {
@@ -1138,6 +1162,34 @@ async function main() {
       assert.equal(fs.existsSync(path.join(dir, 'backups')), false, 'schema v2 file needs no migration backup');
     });
 
+    await runTest('saveCheckpoint rejects mismatched taskId with TASK_OTHER_PROJECT and keeps standalone compatible', async () => {
+      const dir = path.join(tmpRoot, 'hub-cp-task-guard');
+      const store = createHubStore(dir);
+      const projA = path.join(tmpRoot, 'cp-proj-a');
+      const projB = path.join(tmpRoot, 'cp-proj-b');
+      const taskA = store.createTask({ title: 'Task A', fromAi: 'user', toAi: 'claude', projectDir: projA });
+      const cpB = store.saveCheckpoint({ ai: 'codex', projectDir: projB, summary: 'Original B checkpoint' });
+
+      assert.throws(
+        () => store.saveCheckpoint({ ai: 'claude', projectDir: projB, taskId: taskA.id, summary: 'Drifted from A' }),
+        (err) => err.code === 'TASK_OTHER_PROJECT',
+      );
+      for (const badId of ['', '   ', '\t\n', null, 'task-999999', 999999]) {
+        assert.throws(
+          () => store.saveCheckpoint({ ai: 'claude', projectDir: projB, taskId: badId, summary: `Bad ${String(badId)}` }),
+          (err) => err.code === 'INVALID_ARGUMENT' || err.code === 'TASK_NOT_FOUND',
+          `expected store rejection for taskId=${JSON.stringify(badId)}`,
+        );
+      }
+      assert.equal(store.getLatestCheckpoint(projB).id, cpB.id);
+      assert.equal(store.getLatestCheckpoint(projB).summary, 'Original B checkpoint');
+
+      const cpA = store.saveCheckpoint({ ai: 'claude', projectDir: projA, taskId: taskA.id, summary: 'Valid A checkpoint' });
+      assert.equal(store.getLatestCheckpoint(projA).id, cpA.id);
+      const standalone = store.saveCheckpoint({ ai: 'gemini', projectDir: projB, summary: 'Standalone B update' });
+      assert.equal(store.getLatestCheckpoint(projB).id, standalone.id);
+    });
+
     // -----------------------------------------------------------------------
     // 5. Real HTTP MCP Server E2E tests
     // -----------------------------------------------------------------------
@@ -1192,6 +1244,22 @@ async function main() {
       assert.equal(res.status, 200);
       const body = JSON.parse(res.body);
       assert.equal(body.ok, true);
+    });
+
+    await runTest('malformed Host header returns HTTP 400 instead of 500', async () => {
+      const rawResponse = await new Promise((resolve, reject) => {
+        const socket = net.createConnection({ host: '127.0.0.1', port: port1 }, () => {
+          socket.write('GET /health HTTP/1.1\r\nHost: bad host:99999\r\nConnection: close\r\n\r\n');
+        });
+        const chunks = [];
+        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        socket.on('error', reject);
+        socket.setTimeout(5000, () => {
+          socket.destroy(new Error('Timed out waiting for malformed Host response'));
+        });
+      });
+      assert.match(rawResponse, /^HTTP\/1\.1 400\b/, `Expected HTTP 400, got: ${rawResponse.slice(0, 200)}`);
     });
 
     await runTest('POST /mcp rejects missing, invalid Bearer, and any ?key= query param with 401', async () => {
@@ -1361,9 +1429,10 @@ async function main() {
       assert.ok(!/token/i.test(JSON.stringify(ctx)), 'get_handoff_context must not include token estimation fields');
     });
 
-    await runTest('complete_task over HTTP MCP keeps a cancelled task closed and reports v1.2.0', async () => {
+    await runTest('complete_task over HTTP MCP keeps a cancelled task closed and reports package.json version', async () => {
+      const pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')).version;
       const health = JSON.parse((await httpRequest({ port: port1, reqPath: '/health' })).body);
-      assert.equal(health.version, '1.2.0');
+      assert.equal(health.version, pkgVersion);
 
       const initRes = await mcpCall({
         ...bearerCtx,
@@ -1371,10 +1440,10 @@ async function main() {
         params: {
           protocolVersion: '2025-03-26',
           capabilities: {},
-          clientInfo: { name: 'verify-v12', version: '1.2.0' },
+          clientInfo: { name: 'verify-v12', version: pkgVersion },
         },
       });
-      assert.equal(initRes.json?.result?.serverInfo?.version, '1.2.0');
+      assert.equal(initRes.json?.result?.serverInfo?.version, pkgVersion);
 
       const createRes = await callTool(bearerCtx, 'handoff_task', {
         title: 'Task closed before completion',
@@ -1687,8 +1756,11 @@ async function main() {
     await runTest('Spoofed forwarding headers are rejected with 403 on /dashboard and /api/dashboard', async () => {
       const spoofHeaders = [
         { 'X-Forwarded-For': '1.2.3.4' },
+        { 'X-Forwarded-Host': 'evil.example' },
+        { 'X-Forwarded-Proto': 'https' },
         { 'CF-Connecting-IP': '1.2.3.4' },
         { 'X-Real-IP': '1.2.3.4' },
+        { 'True-Client-IP': '1.2.3.4' },
         { Forwarded: 'for=1.2.3.4' },
       ];
       for (const reqPath of ['/dashboard', '/api/dashboard']) {
@@ -1839,6 +1911,10 @@ async function main() {
     await runTest('only a clear answer of agentapi tells whether a message arrived', () => {
       const read = (code, stdout, stderr = '') => readAnswer(code, { stdout, stderr });
       const sent = '{"response":{"sendMessage":{"recipientId":"x","content":"{y}"}}}';
+      for (const code of [0, 1]) {
+        assert.deepEqual(read(code, '{"response":{},"error":{"message":"busy"}}'),
+          { ok: false, unsure: true, reason: 'busy' });
+      }
       for (const stdout of [sent, `${sent}\n`, `{"level":"info"}\n${sent}\n`]) {
         assert.deepEqual(read(0, stdout, 'a warning'), { ok: true }, stdout);
       }
@@ -1905,6 +1981,10 @@ async function main() {
       put('stuck', { to: '--help' });
       await until('the stuck message to be taken', () => fs.existsSync(path.join(post, 'taken', 'stuck.json')));
       assert.deepEqual(await hand('good'), { ok: true });
+      const invalidArg = await hand('invalid-arg', { text: 'invalid\0argument' });
+      assert.equal(invalidArg.ok, false);
+      assert.ok(invalidArg.reason);
+      await until('the failed launch to leave the queue', () => !fs.existsSync(path.join(post, 'taken', 'invalid-arg.json')));
       assert.match((await hand('late', { at: Date.now() - 120_000 })).reason, /quá hạn/);
       assert.match((await hand('wrong', { to: '--help' })).reason, /không hợp lệ/);
       const second = await start();

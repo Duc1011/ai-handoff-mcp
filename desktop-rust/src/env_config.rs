@@ -41,6 +41,7 @@ pub struct EnvConfig {
     pub fallback_order: Vec<String>,
     pub autostart_server: bool,
     pub notifications_enabled: bool,
+    pub language: String,
     /// Settings this app does not manage, written back unchanged.
     pub other: BTreeMap<String, String>,
 }
@@ -62,6 +63,7 @@ impl Default for EnvConfig {
             fallback_order: Vec::new(),
             autostart_server: false,
             notifications_enabled: true,
+            language: "vi".to_string(),
             other: BTreeMap::new(),
         }
     }
@@ -84,6 +86,7 @@ pub struct PublicConfig {
     pub fallback_order: Vec<String>,
     pub autostart_server: bool,
     pub notifications_enabled: bool,
+    pub language: String,
 }
 
 /// What changed when settings from v1.0.0 were upgraded, shown once in the app.
@@ -152,6 +155,7 @@ impl EnvConfig {
             fallback_order: self.fallback_order.clone(),
             autostart_server: self.autostart_server,
             notifications_enabled: self.notifications_enabled,
+            language: normalize_language(Some(&self.language)),
         }
     }
 }
@@ -311,6 +315,15 @@ pub fn format_env_value(raw: &str) -> String {
     format!("\"{}\"", raw.replace('"', ""))
 }
 
+pub fn normalize_language(raw: Option<&str>) -> String {
+    let cleaned = raw.unwrap_or("").trim().to_ascii_lowercase();
+    if cleaned == "en" || cleaned.starts_with("en-") || cleaned.starts_with("en_") {
+        "en".to_string()
+    } else {
+        "vi".to_string()
+    }
+}
+
 pub fn parse_bool(value: Option<&str>, fallback: bool) -> bool {
     let Some(v) = value else {
         return fallback;
@@ -340,11 +353,11 @@ pub fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-const MANAGED_KEYS: [&str; 21] = [
+const MANAGED_KEYS: [&str; 22] = [
     "MCP_TRANSPORT", "PORT", "MCP_PORT", "MCP_HOST", "MCP_API_KEY", "MCP_NO_AUTH", "MCP_ACTIVE_PROJECT",
     "MCP_EXTRA_ROOTS", "MCP_ALLOWED_ROOTS", "MCP_RECENT_PROJECTS", "MCP_DENY_PATHS", "MCP_ENABLE_SHELL",
     "MCP_COMMAND_TIMEOUT", "MCP_MAX_OUTPUT", "MCP_AUDIT_DETAIL", "MCP_FALLBACK_ORDER", "MCP_AUTOSTART_SERVER",
-    "MCP_AUTOSTART_INITIALIZED", "MCP_NOTIFICATIONS", "MCP_DATA_DIR", "MCP_CONFIG_VERSION",
+    "MCP_AUTOSTART_INITIALIZED", "MCP_NOTIFICATIONS", "MCP_LANG", "MCP_DATA_DIR", "MCP_CONFIG_VERSION",
 ];
 
 pub fn serialize_env_config(env_file: &Path, cfg: &EnvConfig) -> String {
@@ -391,6 +404,7 @@ pub fn serialize_env_config(env_file: &Path, cfg: &EnvConfig) -> String {
         ),
         format!("MCP_AUTOSTART_SERVER={}", cfg.autostart_server),
         format!("MCP_NOTIFICATIONS={}", cfg.notifications_enabled),
+        format!("MCP_LANG={}", normalize_language(Some(&cfg.language))),
         "# Giữ lại để v1.0.0 không tự đăng ký khởi động cùng Windows".to_string(),
         "MCP_AUTOSTART_INITIALIZED=true".to_string(),
         format!("MCP_CONFIG_VERSION={}", CONFIG_VERSION),
@@ -460,6 +474,7 @@ fn config_from_map(env_file: &Path, map: BTreeMap<String, String>) -> EnvConfig 
         fallback_order: crate::router::parse_fallback_order(get("MCP_FALLBACK_ORDER")),
         autostart_server: parse_bool(get("MCP_AUTOSTART_SERVER"), true),
         notifications_enabled: parse_bool(get("MCP_NOTIFICATIONS"), true),
+        language: normalize_language(get("MCP_LANG")),
         other: map
             .iter()
             .filter(|(k, _)| !MANAGED_KEYS.contains(&k.as_str()))
@@ -632,6 +647,7 @@ mod tests {
             fallback_order: strings(&["cli", "app"]),
             autostart_server: false,
             notifications_enabled: false,
+            language: "vi".to_string(),
             other: BTreeMap::from([("MCP_SHELL_ENV_ALLOW".to_string(), "FOO,BAR".to_string())]),
         };
 
@@ -794,5 +810,27 @@ mod tests {
         assert!(has_forwarding_header(["X-REAL-IP"]));
         assert!(has_forwarding_header(["Forwarded"]));
         assert!(!has_forwarding_header(["Host", "Content-Type", "X-App-Token"]));
+    }
+
+    #[test]
+    fn language_defaults_to_vi_normalizes_en_and_roundtrips() {
+        assert_eq!(normalize_language(None), "vi");
+        assert_eq!(normalize_language(Some("")), "vi");
+        assert_eq!(normalize_language(Some("vi")), "vi");
+        assert_eq!(normalize_language(Some("fr")), "vi");
+        assert_eq!(normalize_language(Some("EN")), "en");
+        assert_eq!(normalize_language(Some("en-US")), "en");
+        assert_eq!(normalize_language(Some("en_GB")), "en");
+
+        let env_file = PathBuf::from(r"C:\work\ai-handoff\.env");
+        let default_cfg = reread(&env_file, "PORT=8123\n");
+        assert_eq!(default_cfg.language, "vi");
+
+        let cfg = EnvConfig { port: 8123, language: "en".to_string(), ..EnvConfig::default() };
+        let serialized = serialize_env_config(&env_file, &cfg);
+        assert!(serialized.contains("MCP_LANG=en"));
+        let back = reread(&env_file, &serialized);
+        assert_eq!(back.language, "en");
+        assert_eq!(back.to_public().language, "en");
     }
 }

@@ -7,7 +7,8 @@ use std::io::Read;
 use std::path::Path;
 
 /// Limit of the `read_image` tool in src/tools-fs.mjs.
-const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub const PASTED_IMAGE_DIR: &str = ".ai-handoff-images";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Access {
@@ -43,34 +44,63 @@ pub fn check(target: &str, allowed_roots: &[String], denied_paths: &[String]) ->
     }
 }
 
-fn has_image_signature(head: &[u8]) -> bool {
-    head.starts_with(b"\x89PNG\r\n\x1a\n")
-        || head.starts_with(&[0xff, 0xd8, 0xff])
-        || head.starts_with(b"GIF87a")
-        || head.starts_with(b"GIF89a")
-        || (head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WEBP")
+pub fn image_extension(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
 }
 
 /// Why `read_image` could not open this file, or `None` when it can.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn image_problem(path: &str, allowed_roots: &[String], denied_paths: &[String]) -> Option<String> {
+    image_problem_for_lang(path, allowed_roots, denied_paths, "vi")
+}
+
+/// Same as `image_problem`, localized for `"vi"` or `"en"`.
+pub fn image_problem_for_lang(
+    path: &str,
+    allowed_roots: &[String],
+    denied_paths: &[String],
+    lang: &str,
+) -> Option<String> {
+    let en = lang == "en";
     let Ok(meta) = fs::metadata(path) else {
-        return Some("không tìm thấy file".to_string());
+        return Some(if en { "file not found" } else { "không tìm thấy file" }.to_string());
     };
     if !meta.is_file() {
-        return Some("không phải file ảnh".to_string());
+        return Some(if en { "not an image file" } else { "không phải file ảnh" }.to_string());
     }
     match check(path, allowed_roots, denied_paths) {
         Access::Allowed => {}
-        Access::Outside => return Some("nằm ngoài thư mục dự án".to_string()),
-        Access::Blocked(_) => return Some("nằm trong đường dẫn bị khóa".to_string()),
+        Access::Outside => {
+            return Some(if en { "outside project folder" } else { "nằm ngoài thư mục dự án" }.to_string());
+        }
+        Access::Blocked(_) => {
+            return Some(if en { "inside a blocked path" } else { "nằm trong đường dẫn bị khóa" }.to_string());
+        }
     }
     if meta.len() > MAX_IMAGE_BYTES {
-        return Some("lớn hơn 10 MB".to_string());
+        return Some(if en { "larger than 10 MB" } else { "lớn hơn 10 MB" }.to_string());
     }
     let mut head = Vec::new();
     let read = fs::File::open(Path::new(path)).and_then(|f| f.take(12).read_to_end(&mut head));
-    if read.is_err() || !has_image_signature(&head) {
-        return Some("không phải ảnh PNG, JPEG, GIF hoặc WebP hợp lệ".to_string());
+    if read.is_err() || image_extension(&head).is_none() {
+        return Some(
+            if en {
+                "not a valid PNG, JPEG, GIF, or WebP image"
+            } else {
+                "không phải ảnh PNG, JPEG, GIF hoặc WebP hợp lệ"
+            }
+            .to_string(),
+        );
     }
     None
 }
@@ -117,5 +147,33 @@ mod tests {
         assert!(problem("project/private/x.png").unwrap().contains("bị khóa"));
         assert!(problem("project/fake.png").unwrap().contains("không phải ảnh"));
         assert!(problem("project/none.png").unwrap().contains("không tìm thấy"));
+
+        // Verify EN localization of image_problem_for_lang.
+        let problem_en = |rel: &str| {
+            image_problem_for_lang(&dir.join(rel).to_string_lossy(), &allowed, &denied, "en")
+        };
+        assert_eq!(problem_en("project/ok.png"), None);
+        assert_eq!(problem_en("shot.png").as_deref(), Some("outside project folder"));
+        assert_eq!(problem_en("project/private/x.png").as_deref(), Some("inside a blocked path"));
+        assert_eq!(
+            problem_en("project/fake.png").as_deref(),
+            Some("not a valid PNG, JPEG, GIF, or WebP image")
+        );
+        assert_eq!(problem_en("project/none.png").as_deref(), Some("file not found"));
+    }
+
+    #[test]
+    fn image_extension_recognizes_png_jpeg_gif_and_webp() {
+        assert_eq!(image_extension(b"\x89PNG\r\n\x1a\nrest"), Some("png"));
+        assert_eq!(image_extension(&[0xff, 0xd8, 0xff, 0xe0, 0x00]), Some("jpg"));
+        assert_eq!(image_extension(b"GIF87a...."), Some("gif"));
+        assert_eq!(image_extension(b"GIF89a...."), Some("gif"));
+        assert_eq!(image_extension(b"RIFF\x24\x00\x00\x00WEBP"), Some("webp"));
+
+        assert_eq!(image_extension(b"RIFF\x24\x00\x00\x00WEB"), None);
+        assert_eq!(image_extension(b"RIFF\x24\x00\x00\x00AVI "), None);
+        assert_eq!(image_extension(b"GIF88a...."), None);
+        assert_eq!(image_extension(b"BM\x00\x00\x00\x00"), None);
+        assert_eq!(image_extension(b""), None);
     }
 }

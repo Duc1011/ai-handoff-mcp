@@ -12,8 +12,9 @@ const MAX_SCAN_DEPTH: usize = 4;
 const MAX_DIFF_STAT_CHARS: usize = 1500;
 const MAX_DIFF_EXCERPT_CHARS: usize = 6000;
 
-const GIT_SKIP_DIRS: &[&str] = &["node_modules", "target", "bin"];
+const GIT_SKIP_DIRS: &[&str] = &["node_modules", "target", "bin", crate::access::PASTED_IMAGE_DIR];
 const NON_GIT_SKIP_DIRS: &[&str] = &[
+    crate::access::PASTED_IMAGE_DIR,
     ".git",
     "node_modules",
     "target",
@@ -28,10 +29,13 @@ const NON_GIT_SKIP_DIRS: &[&str] = &[
 ];
 
 const DIFF_EXCLUDES: &[&str] = &[
+    ":(exclude).ai-handoff-images",
     ":(exclude)package-lock.json",
     ":(exclude)Cargo.lock",
     ":(exclude)*.png",
     ":(exclude)*.jpg",
+    ":(exclude)*.gif",
+    ":(exclude)*.webp",
     ":(exclude)*.ico",
     ":(exclude)*.exe",
     ":(exclude)*.zip",
@@ -489,18 +493,44 @@ pub fn scan_project_context(working_dir: &Path) -> ProjectContextSnapshot {
     }
 }
 
+#[allow(dead_code)]
 pub fn mode_label_vi(mode: &str) -> &'static str {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "review" => "Review dự án",
-        "continue" => "Làm tiếp công việc",
-        "improve" => "Tối ưu & cải thiện",
-        "custom" => "Yêu cầu riêng",
-        _ => "Review dự án",
+    mode_label(mode, "vi")
+}
+
+pub fn mode_label(mode: &str, lang: &str) -> &'static str {
+    if lang == "en" {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "review" => "Project review",
+            "continue" => "Continue work",
+            "improve" => "Optimize & improve",
+            "custom" => "Custom request",
+            _ => "Project review",
+        }
+    } else {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "review" => "Review dự án",
+            "continue" => "Làm tiếp công việc",
+            "improve" => "Tối ưu & cải thiện",
+            "custom" => "Yêu cầu riêng",
+            _ => "Review dự án",
+        }
     }
 }
 
 /// The last word of a message. After the user's own request it must not ask for something else.
-fn mode_instruction_vi(mode: &str, request: &str) -> &'static str {
+fn mode_instruction(mode: &str, request: &str, lang: &str) -> &'static str {
+    if lang == "en" {
+        if !request.is_empty() {
+            return "Please follow the specific request above.";
+        }
+        return match mode.trim().to_ascii_lowercase().as_str() {
+            "review" => "Please review the project in detail and suggest improvements for the changes.",
+            "continue" => "Please continue the remaining work based on the current context.",
+            "improve" => "Please propose and apply important improvements and optimizations.",
+            _ => "Please review the project in detail and suggest improvements for the changes.",
+        };
+    }
     if !request.is_empty() {
         return "Hãy làm đúng yêu cầu cụ thể ở trên.";
     }
@@ -532,7 +562,20 @@ fn commit_short_hash(snapshot: &ProjectContextSnapshot) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn snapshot_files_label(snapshot: &ProjectContextSnapshot, markdown: bool) -> String {
+fn snapshot_files_label(snapshot: &ProjectContextSnapshot, markdown: bool, lang: &str) -> String {
+    if lang == "en" {
+        if snapshot.is_git_repo && snapshot.change_source == "last_commit" {
+            let base = match commit_short_hash(snapshot) {
+                Some(hash) => format!("Files in latest commit ({})", hash),
+                None => "Files in latest commit".to_string(),
+            };
+            return if markdown { format!("## {}", base) } else { format!("{}:", base) };
+        } else if snapshot.is_git_repo {
+            return if markdown { "## Changed files".to_string() } else { "Recently changed files:".to_string() };
+        } else {
+            return if markdown { "## Recently modified files".to_string() } else { "Recently modified files:".to_string() };
+        }
+    }
     if snapshot.is_git_repo && snapshot.change_source == "last_commit" {
         let base = match commit_short_hash(snapshot) {
             Some(hash) => format!("File trong commit mới nhất ({})", hash),
@@ -556,7 +599,21 @@ fn snapshot_files_label(snapshot: &ProjectContextSnapshot, markdown: bool) -> St
     }
 }
 
-fn snapshot_diff_heading(snapshot: &ProjectContextSnapshot, stat: bool) -> String {
+fn snapshot_diff_heading(snapshot: &ProjectContextSnapshot, stat: bool, lang: &str) -> String {
+    if lang == "en" {
+        if snapshot.is_git_repo && snapshot.change_source == "last_commit" {
+            let base = if stat {
+                "Latest commit diff summary"
+            } else {
+                "Latest commit diff excerpt"
+            };
+            return match commit_short_hash(snapshot) {
+                Some(hash) => format!("## {} ({})", base, hash),
+                None => format!("## {}", base),
+            };
+        }
+        return if stat { "## Diff summary".to_string() } else { "## Diff excerpt".to_string() };
+    }
     if snapshot.is_git_repo && snapshot.change_source == "last_commit" {
         let base = if stat {
             "Tóm tắt diff commit mới nhất"
@@ -574,6 +631,20 @@ fn snapshot_diff_heading(snapshot: &ProjectContextSnapshot, stat: bool) -> Strin
     }
 }
 
+fn push_summary_field(lines: &mut Vec<String>, label: &str, summary: &str) {
+    if summary.contains('\n') {
+        lines.push(format!("- {}:", label));
+        for line in summary.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("  {}", trimmed));
+            }
+        }
+    } else {
+        lines.push(format!("- {}: {}", label, summary));
+    }
+}
+
 fn clean_opt(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -586,6 +657,7 @@ fn clean_list(items: &[String]) -> Vec<&str> {
         .collect()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_switch_prompt(
     target_ai: &str,
     mode: &str,
@@ -600,11 +672,45 @@ pub fn build_switch_prompt(
     image_paths: &[String],
     task_id: Option<u64>,
 ) -> String {
+    build_switch_prompt_for_lang(
+        "vi",
+        target_ai,
+        mode,
+        pack_style,
+        snapshot,
+        checkpoint_summary,
+        checkpoint_ai,
+        checkpoint_decisions,
+        checkpoint_open_issues,
+        checkpoint_next_focus,
+        user_note,
+        image_paths,
+        task_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_switch_prompt_for_lang(
+    lang: &str,
+    target_ai: &str,
+    mode: &str,
+    pack_style: &str,
+    snapshot: &ProjectContextSnapshot,
+    checkpoint_summary: Option<&str>,
+    checkpoint_ai: Option<&str>,
+    checkpoint_decisions: &[String],
+    checkpoint_open_issues: &[String],
+    checkpoint_next_focus: Option<&str>,
+    user_note: &str,
+    image_paths: &[String],
+    task_id: Option<u64>,
+) -> String {
+    let en = lang == "en";
     let ai_name = ai_display_name(target_ai);
-    let mode_label = mode_label_vi(mode);
+    let mode_label = mode_label(mode, lang);
     let project_dir = snapshot.project_dir.trim();
     let note = user_note.trim();
-    let mode_instruction = mode_instruction_vi(mode, note);
+    let mode_instruction = mode_instruction(mode, note, lang);
     let images = clean_list(image_paths);
 
     // "cli" is the same message for a program that must not be asked to call Local MCP.
@@ -612,21 +718,30 @@ pub fn build_switch_prompt(
     if by_mcp || pack_style.trim().eq_ignore_ascii_case("cli") {
         let task_id = task_id.filter(|_| by_mcp);
         let mut lines = Vec::new();
-        lines.push(format!(
-            "[Chuyển giao cho {}{}] Nhiệm vụ: {}",
-            ai_name,
-            if by_mcp { " — Local MCP" } else { "" },
-            mode_label
-        ));
+        lines.push(if en {
+            format!(
+                "[Handoff to {}{}] Task: {}",
+                ai_name,
+                if by_mcp { " — Local MCP" } else { "" },
+                mode_label
+            )
+        } else {
+            format!(
+                "[Chuyển giao cho {}{}] Nhiệm vụ: {}",
+                ai_name,
+                if by_mcp { " — Local MCP" } else { "" },
+                mode_label
+            )
+        });
         if !project_dir.is_empty() {
             let branch_suffix = match (snapshot.is_git_repo, snapshot.branch.as_deref()) {
                 (true, Some(b)) if !b.trim().is_empty() => format!(" (branch: {})", b.trim()),
                 _ => String::new(),
             };
-            lines.push(format!("Dự án: {}{}", project_dir, branch_suffix));
+            lines.push(format!("{}: {}{}", if en { "Project" } else { "Dự án" }, project_dir, branch_suffix));
         }
         if let Some(id) = task_id {
-            lines.push(format!("Task bàn giao: #{}", id));
+            lines.push(format!("{}: #{}", if en { "Handoff task" } else { "Task bàn giao" }, id));
         }
 
         let cp_ai = clean_opt(checkpoint_ai);
@@ -640,68 +755,105 @@ pub fn build_switch_prompt(
             || !cp_issues.is_empty()
             || cp_next.is_some()
         {
-            lines.push("Checkpoint mới nhất:".to_string());
+            lines.push(if en { "Latest checkpoint:".to_string() } else { "Checkpoint mới nhất:".to_string() });
             if let Some(ai) = cp_ai {
-                lines.push(format!("- AI trước: {}", ai));
+                lines.push(format!("- {}: {}", if en { "Previous AI" } else { "AI trước" }, ai));
             }
             if let Some(summary) = cp_summary {
-                lines.push(format!("- Tóm tắt: {}", summary));
+                push_summary_field(&mut lines, if en { "Summary" } else { "Tóm tắt" }, summary);
             }
             if !cp_decisions.is_empty() {
-                lines.push(format!("- Quyết định: {}", cp_decisions.join("; ")));
+                lines.push(format!("- {}: {}", if en { "Decisions" } else { "Quyết định" }, cp_decisions.join("; ")));
             }
             if !cp_issues.is_empty() {
-                lines.push(format!("- Vấn đề mở: {}", cp_issues.join("; ")));
+                lines.push(format!("- {}: {}", if en { "Open issues" } else { "Vấn đề mở" }, cp_issues.join("; ")));
             }
             if let Some(next) = cp_next {
-                lines.push(format!("- Tiếp theo: {}", next));
+                lines.push(format!("- {}: {}", if en { "Next" } else { "Tiếp theo" }, next));
             }
         }
 
         if !snapshot.changed_files.is_empty() {
-            lines.push(snapshot_files_label(snapshot, false));
+            lines.push(snapshot_files_label(snapshot, false, lang));
             for entry in snapshot.changed_files.iter().take(15) {
                 lines.push(format!("- [{}] {}", entry.status, entry.path));
             }
             if snapshot.changed_files.len() > 15 {
-                lines.push(format!(
-                    "- ... (+{} file khác)",
-                    snapshot.changed_files.len() - 15
-                ));
+                let extra = snapshot.changed_files.len() - 15;
+                lines.push(if en {
+                    format!("- ... (+{} more files)", extra)
+                } else {
+                    format!("- ... (+{} file khác)", extra)
+                });
             }
         }
 
         if !images.is_empty() {
-            lines.push(format!(
-                "Ảnh đính kèm ({}):",
-                if by_mcp { "gọi Local MCP `read_image` để xem" } else { "mở file để xem" }
-            ));
+            lines.push(if en {
+                format!(
+                    "Attached images ({}):",
+                    if by_mcp { "call Local MCP `read_image` to view" } else { "open file to view" }
+                )
+            } else {
+                format!(
+                    "Ảnh đính kèm ({}):",
+                    if by_mcp { "gọi Local MCP `read_image` để xem" } else { "mở file để xem" }
+                )
+            });
             for img in &images {
                 lines.push(format!("- {}", img));
             }
         }
 
         if !note.is_empty() {
-            lines.push(format!("Yêu cầu cụ thể: {}", note));
+            lines.push(format!("{}: {}", if en { "Specific request" } else { "Yêu cầu cụ thể" }, note));
         }
 
         if by_mcp && !project_dir.is_empty() {
-            lines.push(format!(
-                "→ Hãy gọi Local MCP tool `get_handoff_context` với projectDir=\"{}\" để lấy đầy đủ ngữ cảnh chung.",
-                project_dir
-            ));
+            lines.push(if en {
+                format!(
+                    "→ Call Local MCP tool `get_handoff_context` with projectDir=\"{}\" to load the full shared context.",
+                    project_dir
+                )
+            } else {
+                format!(
+                    "→ Hãy gọi Local MCP tool `get_handoff_context` với projectDir=\"{}\" để lấy đầy đủ ngữ cảnh chung.",
+                    project_dir
+                )
+            });
         } else if by_mcp {
-            lines.push(
+            lines.push(if en {
+                "→ Call Local MCP tool `get_handoff_context` to load the full shared context.".to_string()
+            } else {
                 "→ Hãy gọi Local MCP tool `get_handoff_context` để lấy đầy đủ ngữ cảnh chung."
-                    .to_string(),
-            );
+                    .to_string()
+            });
         }
         lines.push(mode_instruction.to_string());
         if let Some(id) = task_id {
-            lines.push(format!(
-                "Khi xong, gọi Local MCP tool `complete_task` với id={} và lưu lại bằng `save_checkpoint`.",
-                id
-            ));
+            lines.push(if en {
+                if !project_dir.is_empty() {
+                    format!(
+                        "When done, pass that same projectDir to `complete_task` with id={} and `save_checkpoint` with taskId={}; stop on mismatch.",
+                        id, id
+                    )
+                } else {
+                    format!(
+                        "When done, call `complete_task` with id={} and `save_checkpoint` with taskId={}; stop on mismatch.",
+                        id, id
+                    )
+                }
+            } else if !project_dir.is_empty() {
+                format!(
+                    "Khi xong, truyền cùng projectDir trên cho `complete_task` với id={} và `save_checkpoint` với taskId={}; dừng nếu lệch dự án.",
+                    id, id
+                )
+            } else {
+                format!(
+                    "Khi xong, gọi `complete_task` với id={} và `save_checkpoint` với taskId={}; dừng nếu lệch dự án.",
+                    id, id
+                )
+            });
         }
         return lines.join("\n");
     }
@@ -709,8 +861,12 @@ pub fn build_switch_prompt(
     let mut sections = Vec::new();
 
     let mut header = vec![
-        format!("# Chuyển giao công việc cho {}", ai_name),
-        format!("- Nhiệm vụ: {}", mode_label),
+        if en {
+            format!("# Handoff to {}", ai_name)
+        } else {
+            format!("# Chuyển giao công việc cho {}", ai_name)
+        },
+        format!("- {}: {}", if en { "Task" } else { "Nhiệm vụ" }, mode_label),
     ];
     if !project_dir.is_empty() {
         let repo_info = if snapshot.is_git_repo {
@@ -718,10 +874,12 @@ pub fn build_switch_prompt(
                 Some(b) => format!(" (git: {})", b),
                 None => " (git)".to_string(),
             }
+        } else if en {
+            " (plain folder)".to_string()
         } else {
             " (thư mục thường)".to_string()
         };
-        header.push(format!("- Dự án: {}{}", project_dir, repo_info));
+        header.push(format!("- {}: {}{}", if en { "Project" } else { "Dự án" }, project_dir, repo_info));
     }
     sections.push(header.join("\n"));
 
@@ -737,27 +895,27 @@ pub fn build_switch_prompt(
         || !cp_issues.is_empty()
         || cp_next.is_some()
     {
-        let mut cp_lines = vec!["## Checkpoint mới nhất".to_string()];
+        let mut cp_lines = vec![if en { "## Latest checkpoint".to_string() } else { "## Checkpoint mới nhất".to_string() }];
         if let Some(ai) = cp_ai {
-            cp_lines.push(format!("- AI trước: {}", ai));
+            cp_lines.push(format!("- {}: {}", if en { "Previous AI" } else { "AI trước" }, ai));
         }
         if let Some(summary) = cp_summary {
-            cp_lines.push(format!("- Tóm tắt: {}", summary));
+            push_summary_field(&mut cp_lines, if en { "Summary" } else { "Tóm tắt" }, summary);
         }
         if !cp_decisions.is_empty() {
-            cp_lines.push(format!("- Quyết định: {}", cp_decisions.join("; ")));
+            cp_lines.push(format!("- {}: {}", if en { "Decisions" } else { "Quyết định" }, cp_decisions.join("; ")));
         }
         if !cp_issues.is_empty() {
-            cp_lines.push(format!("- Vấn đề đang mở: {}", cp_issues.join("; ")));
+            cp_lines.push(format!("- {}: {}", if en { "Open issues" } else { "Vấn đề đang mở" }, cp_issues.join("; ")));
         }
         if let Some(next) = cp_next {
-            cp_lines.push(format!("- Bước tiếp theo: {}", next));
+            cp_lines.push(format!("- {}: {}", if en { "Next step" } else { "Bước tiếp theo" }, next));
         }
         sections.push(cp_lines.join("\n"));
     }
 
     if !snapshot.changed_files.is_empty() {
-        let mut file_lines = vec![snapshot_files_label(snapshot, true)];
+        let mut file_lines = vec![snapshot_files_label(snapshot, true, lang)];
         for entry in &snapshot.changed_files {
             file_lines.push(format!("- [{}] {}", entry.status, entry.path));
         }
@@ -767,7 +925,7 @@ pub fn build_switch_prompt(
     if !snapshot.diff_stat.trim().is_empty() {
         sections.push(format!(
             "{}\n```\n{}\n```",
-            snapshot_diff_heading(snapshot, true),
+            snapshot_diff_heading(snapshot, true, lang),
             snapshot.diff_stat.trim_end()
         ));
     }
@@ -775,15 +933,17 @@ pub fn build_switch_prompt(
     if !snapshot.diff_excerpt.trim().is_empty() {
         sections.push(format!(
             "{}\n```diff\n{}\n```",
-            snapshot_diff_heading(snapshot, false),
+            snapshot_diff_heading(snapshot, false, lang),
             snapshot.diff_excerpt.trim_end()
         ));
     }
 
     if !images.is_empty() {
-        let mut img_lines = vec![
-            "## Ảnh đính kèm (gọi MCP `read_image` hoặc xem ảnh dán thủ công)".to_string(),
-        ];
+        let mut img_lines = vec![if en {
+            "## Attached images (call MCP `read_image` or inspect manually attached images)".to_string()
+        } else {
+            "## Ảnh đính kèm (gọi MCP `read_image` hoặc xem ảnh dán thủ công)".to_string()
+        }];
         for img in &images {
             img_lines.push(format!("- {}", img));
         }
@@ -791,7 +951,7 @@ pub fn build_switch_prompt(
     }
 
     if !note.is_empty() {
-        sections.push(format!("## Yêu cầu cụ thể\n{}", note));
+        sections.push(format!("## {}\n{}", if en { "Specific request" } else { "Yêu cầu cụ thể" }, note));
     }
 
     sections.push(mode_instruction.to_string());
@@ -846,6 +1006,7 @@ mod tests {
 
         // Ignored directories should never appear
         for skipped in [
+            ".ai-handoff-images/paste-abc.png",
             ".git/config",
             "node_modules/pkg/index.js",
             "target/debug/app.exe",
@@ -1109,10 +1270,27 @@ mod tests {
             Some(("src/has space/file.rs".to_string(), "M"))
         );
 
+        assert!(should_skip_relative_path(".ai-handoff-images/paste-1.png", GIT_SKIP_DIRS));
         assert!(should_skip_relative_path("node_modules/pkg/a.js", GIT_SKIP_DIRS));
         assert!(should_skip_relative_path("desktop-rust/target/debug/x.exe", GIT_SKIP_DIRS));
         assert!(should_skip_relative_path("bin/tool.exe", GIT_SKIP_DIRS));
         assert!(!should_skip_relative_path("desktop-rust/src/context.rs", GIT_SKIP_DIRS));
+        assert!(DIFF_EXCLUDES.contains(&":(exclude).ai-handoff-images"));
+        assert!(DIFF_EXCLUDES.contains(&":(exclude)*.gif"));
+        assert!(DIFF_EXCLUDES.contains(&":(exclude)*.webp"));
+    }
+
+    #[test]
+    fn non_git_scan_skips_pasted_image_dir() {
+        let dir = TempDirGuard::new("non_git_pasted");
+        write_file(&dir.path.join(".ai-handoff-images/.gitignore"), "*\n");
+        write_file(&dir.path.join(".ai-handoff-images/paste-1234.png"), "png");
+        write_file(&dir.path.join("src/app.rs"), "fn main() {}");
+
+        let snapshot = scan_project_context(&dir.path);
+        assert!(!snapshot.is_git_repo);
+        assert_eq!(snapshot.changed_files.len(), 1);
+        assert_eq!(snapshot.changed_files[0].path, "src/app.rs");
     }
 
     #[test]
@@ -1183,6 +1361,68 @@ mod tests {
         assert!(full_prompt.contains("## Tóm tắt diff commit mới nhất ("));
         assert!(full_prompt.contains("## Diff rút gọn commit mới nhất ("));
         assert!(!full_prompt.contains("## File thay đổi"));
+
+        let en_mcp = build_switch_prompt_for_lang(
+            "en",
+            "claude",
+            "review",
+            "mcp",
+            &snap,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            "",
+            &[],
+            Some(9),
+        );
+        assert!(en_mcp.contains("[Handoff to Claude — Local MCP] Task: Project review"));
+        assert!(en_mcp.contains("Files in latest commit ("));
+        assert!(en_mcp.contains("`get_handoff_context`"));
+        assert!(en_mcp.contains("projectDir=\""));
+        assert!(en_mcp.contains("taskId=9"));
+        assert!(en_mcp.contains("stop on mismatch"));
+
+        let vi_bullet = build_switch_prompt(
+            "claude",
+            "review",
+            "mcp",
+            &snap,
+            Some("- Done A\n- Done B"),
+            Some("claude"),
+            &[],
+            &[],
+            None,
+            "",
+            &[],
+            Some(9),
+        );
+        assert!(vi_bullet.contains("- Tóm tắt:\n  - Done A\n  - Done B"));
+        assert!(vi_bullet.contains("taskId=9"));
+        assert!(vi_bullet.contains("dừng nếu lệch dự án"));
+
+        let en_full = build_switch_prompt_for_lang(
+            "en",
+            "codex",
+            "continue",
+            "full",
+            &snap,
+            Some("- Done step 1\n- Verified"),
+            Some("claude"),
+            &["Use Rust".to_string()],
+            &["Need tests".to_string()],
+            Some("Finish step 2"),
+            "",
+            &[],
+            None,
+        );
+        assert!(en_full.contains("# Handoff to ChatGPT"));
+        assert!(en_full.contains("## Latest checkpoint"));
+        assert!(en_full.contains("- Summary:\n  - Done step 1\n  - Verified"));
+        assert!(en_full.contains("## Files in latest commit ("));
+        assert!(en_full.contains("## Latest commit diff summary ("));
+        assert!(en_full.contains("## Latest commit diff excerpt ("));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

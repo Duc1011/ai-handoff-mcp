@@ -678,10 +678,13 @@ export function createHubStore(dataDir) {
       return Object.values(read().notes).filter((n) => !key || visibleFrom(n, key)).sort(newestNoteFirst);
     },
 
-    saveCheckpoint({ ai, projectDir, summary, decisions, modifiedFiles, openIssues, nextFocus } = {}) {
+    saveCheckpoint({ ai, projectDir, taskId, summary, decisions, modifiedFiles, openIssues, nextFocus } = {}) {
       const cleanSummary = trimmed(summary);
       if (!cleanSummary) throw hubError('INVALID_ARGUMENT', 'Checkpoint summary is required');
       return change((state) => {
+        if (taskId !== undefined) {
+          requireTask(state, taskId, projectDir);
+        }
         const checkpoint = {
           id: `cp-${Date.now()}-${randomBytes(3).toString('hex')}`,
           ai: normalizeAiName(ai, 'unknown'),

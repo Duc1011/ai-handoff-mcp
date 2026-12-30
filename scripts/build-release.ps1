@@ -22,7 +22,7 @@ $BuiltExe = Join-Path $Root 'desktop-rust/target/release/ai-handoff-mcp-app.exe'
 $ExeName = 'AI-Handoff-MCP.exe'
 $RootFiles = @(
     'package.json', 'package-lock.json', 'start.ps1', 'setup.ps1', '.env.example',
-    'README.md', 'HUONG-DAN.md', 'CHANGELOG.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md'
+    'README.md', 'README.vi.md', 'GUIDE.en.md', 'HUONG-DAN.md', 'CHANGELOG.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md'
 )
 $Npm = (Get-Command 'npm.cmd', 'npm' -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 
@@ -96,7 +96,7 @@ try {
 
     $unexpected = @(Get-ChildItem -LiteralPath $Package -Force | Where-Object { $_.Name -notin ($RootFiles + $ExeName + 'src' + 'node_modules') })
     $unexpected += @(Get-ChildItem -LiteralPath $Package -Recurse -Force | Where-Object {
-        ($_.Name -like '.env*' -and $_.Name -ne '.env.example') -or $_.Name -in @('.git', 'hub.json', 'audit.jsonl')
+        ($_.Name -like '.env*' -and $_.Name -ne '.env.example') -or $_.Name -like 'audit*.jsonl' -or $_.Name -like '*.log' -or $_.Name -in @('.git', 'hub.json', 'courier', '.ai-handoff-images')
     })
     if ($unexpected.Count -gt 0) { throw "Unexpected files in the package: $($unexpected.FullName -join ', ')" }
     foreach ($needed in @($ExeName, 'src/server.mjs', 'src/launcher.mjs', 'src/antigravity.mjs', 'node_modules/zod/package.json', 'node_modules/@modelcontextprotocol/sdk/package.json')) {

@@ -5,7 +5,17 @@ import { z } from 'zod';
 const IS_WIN = process.platform === 'win32';
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_GREP_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_READ_BYTES = 50 * 1024 * 1024;
 const DEFAULT_EXCLUDES = ['node_modules', '.git'];
+
+function assertReadableSize(size, filePath) {
+  if (size > MAX_READ_BYTES) {
+    throw Object.assign(
+      new Error(`File exceeds 50MB read limit (${(size / (1024 * 1024)).toFixed(2)} MB): ${filePath}`),
+      { code: 'FILE_TOO_LARGE' }
+    );
+  }
+}
 
 function toTextResult(payload) {
   return {
@@ -445,6 +455,7 @@ export function registerFsTools(server, { sandbox, audit, config }) {
       if (!st.isFile()) {
         throw Object.assign(new Error(`Not a regular file: ${resolved}`), { code: 'EISDIR' });
       }
+      assertReadableSize(st.size, resolved);
       const enc = encoding === 'utf8' ? 'utf-8' : encoding;
       let content = await fs.readFile(resolved, enc);
 
@@ -481,6 +492,7 @@ export function registerFsTools(server, { sandbox, audit, config }) {
           if (!st.isFile()) {
             throw Object.assign(new Error(`Not a regular file: ${resolved}`), { code: 'EISDIR' });
           }
+          assertReadableSize(st.size, resolved);
           const raw = await fs.readFile(resolved, 'utf-8');
           const remaining = Math.max(0, getMaxOutput() - totalChars);
           if (remaining === 0) {
@@ -598,6 +610,11 @@ export function registerFsTools(server, { sandbox, audit, config }) {
     },
     async ({ path: inputPath, target, replacement, replaceAll }) => {
       const resolved = sandbox.assertAllowedPath(inputPath, { mustExist: true });
+      const st = await fs.stat(resolved);
+      if (!st.isFile()) {
+        throw Object.assign(new Error(`Not a regular file: ${resolved}`), { code: 'EISDIR' });
+      }
+      assertReadableSize(st.size, resolved);
       const raw = await fs.readFile(resolved);
       const original = raw.toString('utf-8');
       if (!Buffer.from(original, 'utf-8').equals(raw)) {
@@ -1023,6 +1040,8 @@ export function registerFsTools(server, { sandbox, audit, config }) {
       if (!stB.isFile()) {
         throw Object.assign(new Error(`Not a regular file: ${resolvedB}`), { code: 'EISDIR' });
       }
+      assertReadableSize(stA.size, resolvedA);
+      assertReadableSize(stB.size, resolvedB);
       const [bufA, bufB] = await Promise.all([fs.readFile(resolvedA), fs.readFile(resolvedB)]);
       if (isBinaryBuffer(bufA) || isBinaryBuffer(bufB)) {
         throw Object.assign(new Error('Cannot diff binary files.'), { code: 'BINARY_FILE' });

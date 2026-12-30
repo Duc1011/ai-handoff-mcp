@@ -586,6 +586,110 @@ try {
     await app.quit();
   });
 
+  await test('pasted images stay in the selected project and reach the actual CLI prompt and read_image', async () => {
+    const app = await (await ws.app()).start();
+    const A = ws.project('paste-a');
+    const B = ws.project('paste-b');
+    await app.selectProject(A);
+    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const dest = path.join(A, '.ai-handoff-images');
+    const paste = (body) => app.raw('POST', '/api/images/paste', body);
+    assert.equal((await paste({ data })).status, 400);
+    assert.equal((await paste({ projectDir: B, data })).status, 409);
+    assert.equal((await paste({ projectDir: A, data: 'not base64' })).status, 400);
+    assert.equal((await paste({ projectDir: A, data: 'dGV4dA==' })).status, 415);
+    const big = Buffer.alloc(10 * 1024 * 1024 + 1);
+    PNG.copy(big);
+    assert.equal((await paste({ projectDir: A, data: big.toString('base64') })).status, 413);
+    assert.ok(!fs.existsSync(dest));
+    const saved = await app.post('/api/images/paste', { projectDir: A, data, path: path.join(B, 'ignored.jpg') });
+    assert.equal(path.dirname(saved.path), dest);
+    assert.match(path.basename(saved.path), /^paste-[a-zA-Z0-9_-]+\.png$/);
+    assert.equal(fs.readFileSync(saved.path, 'base64'), data);
+    assert.equal(fs.readFileSync(path.join(dest, '.gitignore'), 'utf8').trim(), '*');
+    const second = await app.post('/api/images/paste', { projectDir: A, data: big.subarray(0, -1).toString('base64') });
+    assert.notEqual(second.path, saved.path);
+    assert.equal(fs.statSync(second.path).size, 10 * 1024 * 1024);
+    const sent = await handOffToCli(app, 'claude', 'ok', { projectDir: A, imagePaths: [saved.path] });
+    await app.waitPipeline();
+    assert.ok(ws.cliCalls()[0].prompt.includes(saved.path));
+    assert.deepEqual(sent.skippedImages, []);
+    const stateAfterPaste = await app.state();
+    assert.ok(
+      !stateAfterPaste.projectContext.changedFiles.some((f) => f.path.includes('.ai-handoff-images')),
+      'pasted images must be excluded from projectContext.changedFiles',
+    );
+    const pasteTask = app.hubOnDisk().tasks.find((t) => t.id === sent.taskId);
+    assert.ok(
+      pasteTask.filesChanged.includes(saved.path) && !pasteTask.filesChanged.includes(second.path),
+      'task.filesChanged should keep explicitly attached images but exclude unattached .ai-handoff-images files',
+    );
+    const { json } = await httpJson({
+      port: app.port, method: 'POST', reqPath: '/mcp',
+      headers: { Authorization: 'Bearer ' + app.apiKey, Accept: 'application/json, text/event-stream' },
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_image', arguments: { path: saved.path } } },
+    });
+    assert.equal(json.result.content[0].type, 'image');
+    assert.equal(json.result.content[0].data, data);
+
+    // JPEG, GIF89a, and WebP paste + read_image
+    const formats = [
+      ['jpg', 'image/jpeg', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01])],
+      ['gif', 'image/gif', Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;', 'latin1')],
+      ['webp', 'image/webp', Buffer.concat([Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ', 'latin1'), Buffer.alloc(8)])],
+    ];
+    for (const [ext, mime, buf] of formats) {
+      const b64 = buf.toString('base64');
+      const fmtSaved = await app.post('/api/images/paste', { projectDir: A, data: b64 });
+      assert.match(path.basename(fmtSaved.path), new RegExp(`^paste-[a-zA-Z0-9_-]+\\.${ext}$`));
+      const fmtRes = await httpJson({
+        port: app.port, method: 'POST', reqPath: '/mcp',
+        headers: { Authorization: 'Bearer ' + app.apiKey, Accept: 'application/json, text/event-stream' },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_image', arguments: { path: fmtSaved.path } } },
+      });
+      assert.equal(fmtRes.json.result.content[0].type, 'image', ext);
+      assert.equal(fmtRes.json.result.content[0].mimeType, mime, ext);
+      assert.equal(fmtRes.json.result.content[0].data, b64, ext);
+    }
+
+    await app.post('/api/config', { deniedPaths: [dest] });
+    assert.equal((await paste({ projectDir: A, data })).status, 403);
+    await app.selectProject(B);
+    assert.equal((await paste({ projectDir: A, data })).status, 409);
+    const other = path.join(B, '.ai-handoff-images');
+    fs.mkdirSync(other);
+    assert.equal((await paste({ projectDir: B, data })).status, 403);
+    assert.deepEqual(fs.readdirSync(other), []);
+
+    // Tampered .gitignore (!= "*\n") must fail closed with 403.
+    fs.writeFileSync(path.join(other, '.gitignore'), '# custom rules\n');
+    assert.equal((await paste({ projectDir: B, data })).status, 403);
+    assert.deepEqual(fs.readdirSync(other), ['.gitignore']);
+
+    // Symlink/junction .ai-handoff-images pointing outside must fail closed with 403.
+    const C = ws.project('paste-c');
+    await app.selectProject(C);
+    const linkDest = path.join(C, '.ai-handoff-images');
+    const linkTarget = path.join(ws.base, 'paste-link-target');
+    fs.mkdirSync(linkTarget, { recursive: true });
+    let linked = true;
+    try {
+      fs.symlinkSync(linkTarget, linkDest, IS_WIN ? 'junction' : 'dir');
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'ENOTSUP')) {
+        linked = false;
+      } else {
+        throw err;
+      }
+    }
+    if (linked) {
+      assert.equal((await paste({ projectDir: C, data })).status, 403);
+      assert.deepEqual(fs.readdirSync(linkTarget), []);
+    }
+    assert.deepEqual((await app.state()).config.allowedRoots, [C]);
+    await app.quit();
+  });
+
   await test('the dashboard shows data only after signing in with a one-time ticket', async () => {
     const app = await (await ws.app()).start();
     await app.selectProject(ws.project('dash-a'));
@@ -1085,9 +1189,10 @@ try {
     const opened = await app.raw('POST', '/api/notify/open', { taskId: task.id, projectDir: B });
     assert.equal(opened.status, 200, opened.text);
     assert.equal(opened.json.ok, true);
+    assert.equal(typeof opened.json.eventId, 'number');
 
     const afterOpen = await app.state();
-    assert.deepEqual(afterOpen.pendingOpenTask, { id: task.id, projectDir: B });
+    assert.deepEqual(afterOpen.pendingOpenTask, { eventId: opened.json.eventId, id: task.id, projectDir: B });
     assert.equal(afterOpen.config.activeProject, A, 'notify/open must not auto-switch the active project');
 
     const acked = await app.post('/api/notify/ack', {});
@@ -1108,7 +1213,8 @@ try {
     await app.start({ env: { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog } });
     await app.waitServer();
 
-    assert.equal((await app.health()).version, '1.2.0');
+    const pkgVersion = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version;
+    assert.equal((await app.health()).version, pkgVersion);
     const state = await app.state();
     assert.equal(state.notificationsEnabled, true);
     assert.equal(state.config.notificationsEnabled, true);
@@ -1292,6 +1398,221 @@ try {
     const lock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'));
     assert.equal(lock.version, pkg.version);
     assert.equal(lock.packages?.['']?.version, pkg.version);
+  });
+
+  await test('switching language to English persists MCP_LANG=en and localizes notifications, CLI stdin, agy warning, and feedback', async () => {
+    const app = await ws.app();
+    const notifyLog = path.join(app.dir, 'notify-en.jsonl');
+    const notifyEnv = { AI_HANDOFF_TEST_NOTIFY_LOG: notifyLog };
+    await app.start({ env: notifyEnv });
+    const A = ws.project('lang-en-proj');
+    await app.selectProject(A);
+
+    const initial = await app.state();
+    assert.equal(initial.language, 'vi');
+    assert.equal(initial.config.language, 'vi');
+
+    const switched = await app.post('/api/language', { language: 'en' });
+    assert.equal(switched.ok, true);
+    assert.equal(switched.language, 'en');
+    assert.equal(app.readEnv().MCP_LANG, 'en');
+    let state = await app.state();
+    assert.equal(state.language, 'en');
+    assert.equal(state.config.language, 'en');
+
+    // Empty / invalid POST /api/language and POST /api/config must return 400 and never reset language or partially write port.
+    const portBefore = (await app.state()).config.port;
+    for (const bad of [{}, { language: '' }, { language: 'fr' }, { language: 123 }]) {
+      const res = await app.raw('POST', '/api/language', bad);
+      assert.equal(res.status, 400, `expected 400 from /api/language for ${JSON.stringify(bad)}, got ${res.status}`);
+    }
+    for (const bad of [
+      { language: '' },
+      { language: '   ' },
+      { language: 'fr' },
+      { language: 123 },
+      { port: portBefore + 1, language: 'fr' },
+    ]) {
+      const res = await app.raw('POST', '/api/config', bad);
+      assert.equal(res.status, 400, `expected 400 from /api/config for ${JSON.stringify(bad)}, got ${res.status}`);
+    }
+    assert.equal((await app.state()).language, 'en');
+    assert.equal((await app.state()).config.port, portBefore, 'failed /api/config must not partially write port');
+    assert.equal(app.readEnv().MCP_LANG, 'en');
+
+    // Image check errors must be localized to English in EN mode.
+    const outsideImg = path.join(ws.project('lang-en-outside'), 'out.png');
+    const fakeImg = path.join(A, 'fake.png');
+    const missingImg = path.join(A, 'missing.png');
+    fs.writeFileSync(outsideImg, PNG);
+    fs.writeFileSync(fakeImg, 'not an image');
+    const { images: checkedEn } = await app.post('/api/images/check', { paths: [outsideImg, fakeImg, missingImg] });
+    assert.deepEqual(
+      checkedEn.map((i) => i.problem),
+      ['outside project folder', 'not a valid PNG, JPEG, GIF, or WebP image', 'file not found'],
+    );
+
+    // Claude handoff: prompt, delivery feedback, attempts.reason AND actual CLI stdin must be English.
+    const enHandoff = await handOffToCli(app, 'claude', 'ok', { instruction: 'Check English prompt' });
+    await app.waitPipeline();
+    assert.match(enHandoff.prompt, /^\[Handoff to Claude — Local MCP\] Task: /);
+    assert.match(enHandoff.prompt, /Project:/);
+    assert.match(enHandoff.prompt, new RegExp(`projectDir="${A.replace(/\\/g, '\\\\')}"`));
+    assert.match(enHandoff.prompt, new RegExp(`taskId=${enHandoff.taskId}`));
+    assert.match(enHandoff.message, /^Running /);
+    assert.doesNotMatch(enHandoff.message, /Đang chạy ngầm/);
+    assert.equal(enHandoff.attempts[0]?.reason, 'opened');
+    const claudeCall = ws.cliCalls()[0];
+    assert.ok(claudeCall, 'expected fake Claude CLI call');
+    assert.match(claudeCall.prompt, /STEP 1\/1 \(CLAUDE\)/);
+    assert.match(claudeCall.prompt, /Working directory:/);
+    assert.match(claudeCall.prompt, /Overall goal:/);
+    assert.match(claudeCall.prompt, /Instruction for this step:/);
+    assert.doesNotMatch(claudeCall.prompt, /BƯỚC 1\/1|Thư mục làm việc|Mục tiêu tổng thể|Nhiệm vụ riêng cho bước này|bước cuối cùng/);
+
+    // Antigravity (agy) handoff with autoApprove=false must use English non-auto-approve warning.
+    await handOffToCli(app, 'gemini', 'ok', { instruction: 'Inspect safely', autoApprove: false });
+    await app.waitPipeline();
+    const agyCall = ws.cliCalls()[0];
+    assert.ok(agyCall, 'expected fake agy CLI call');
+    assert.match(agyCall.prompt, /Note: this run has no interactive permission approver/);
+    assert.doesNotMatch(agyCall.prompt, /Lưu ý:/);
+
+    // English CLI failure and agy refusal messages must be English (preserving raw CLI output/commands).
+    await handOffToCli(app, 'claude', 'fail', { instruction: 'Trigger failure in English' });
+    const failedRun = await app.waitPipeline();
+    assert.equal(failedRun.status, 'failed');
+    assert.match(failedRun.error, /^Step 1\/1 \(claude\) exited with code 3\./);
+    assert.doesNotMatch(failedRun.error, /Bước 1\/1|thoát với mã/);
+
+    await handOffToCli(app, 'gemini', 'refused', { instruction: 'Trigger agy refusal in English', autoApprove: false });
+    const refusedRun = await app.waitPipeline();
+    assert.equal(refusedRun.status, 'failed');
+    assert.match(refusedRun.error, /Antigravity CLI stopped because your approval is required:/);
+    assert.match(refusedRun.error, /To approve and continue, open PowerShell in the project folder and run: agy --conversation /);
+    assert.doesNotMatch(refusedRun.error, /dừng lại vì cần bạn duyệt|Để tự duyệt và làm tiếp/);
+
+    // Multi-step pipeline in English: both steps must receive English boilerplate on stdin.
+    ws.clearCliCalls();
+    await app.post('/api/pipeline/start', {
+      workingDir: A,
+      projectDir: A,
+      goal: 'Verify English 2-step pipeline',
+      steps: [
+        { ai: 'claude', instruction: 'Step one plan' },
+        { ai: 'codex', instruction: 'Step two implement' },
+      ],
+      maxSteps: 2,
+      stepTimeoutSec: 60,
+      autoApprove: true,
+    });
+    assert.equal((await app.waitPipeline()).status, 'done');
+    const plCalls = ws.cliCalls();
+    assert.equal(plCalls.length, 2);
+    assert.match(plCalls[0].prompt, /STEP 1\/2 \(CLAUDE\)/);
+    assert.match(plCalls[0].prompt, /to hand off to the next step\./);
+    assert.doesNotMatch(plCalls[0].prompt, /BƯỚC |bước kế tiếp/);
+    assert.match(plCalls[1].prompt, /STEP 2\/2 \(CODEX\)/);
+    assert.match(plCalls[1].prompt, /Handoff from previous step \(claude\):/);
+    assert.match(plCalls[1].prompt, /This is the final step\./);
+    assert.doesNotMatch(plCalls[1].prompt, /BƯỚC |Bàn giao từ bước trước|bước cuối cùng/);
+
+    const mcp = await app.mcp();
+    const { task } = await app.post('/api/hub/task', { title: 'English toast check', fromAi: 'user', toAi: 'codex' });
+    await mcp.call('complete_task', { id: task.id, completedBy: 'codex', projectDir: A, resultSummary: 'All green' });
+    const events = await waitFor(
+      () => {
+        const list = readNotifyLog(notifyLog);
+        return list.some((e) => e.taskId === task.id) ? list : null;
+      },
+      { what: 'English notification', timeoutMs: 12000 },
+    );
+    const toast = events.find((e) => e.taskId === task.id);
+    assert.equal(toast.title, `Codex finished task #${task.id}`);
+    assert.equal(toast.body, 'All green');
+
+    // Verify persistence across restart
+    await app.quit();
+    await app.start({ env: notifyEnv });
+    await app.waitServer();
+    state = await app.state();
+    assert.equal(state.language, 'en');
+    assert.equal(state.config.language, 'en');
+
+    // Notification eventId ordering: stale /api/notify/ack(ev1) must NOT clear a newer ev2.
+    const ev1 = await app.post('/api/notify/open', { taskId: 101, projectDir: A });
+    const ev2 = await app.post('/api/notify/open', { taskId: 102, projectDir: A });
+    assert.ok(ev2.eventId > ev1.eventId, 'eventId must increase monotonically');
+    const staleAck = await app.post('/api/notify/ack', { eventId: ev1.eventId });
+    for (const eventId of [String(ev1.eventId), null, false, -1, 0, 1.5, {}]) {
+      assert.equal((await app.raw('POST', '/api/notify/ack', { eventId })).status, 400);
+      assert.equal((await app.state()).pendingOpenTask.eventId, ev2.eventId);
+    }
+    assert.equal(staleAck.cleared, false);
+    assert.equal((await app.state()).pendingOpenTask?.eventId, ev2.eventId);
+    const freshAck = await app.post('/api/notify/ack', { eventId: ev2.eventId });
+    assert.equal(freshAck.cleared, true);
+    assert.equal((await app.state()).pendingOpenTask, null);
+
+    // Refusals follow the language as well, also the reasons inside them.
+    const refusal = async (route, body) => (await app.raw('POST', route, body)).json.error;
+    const refusals = [
+      ['/api/hub/task/close', { id: 9999, projectDir: A }, 'Task #9999 not found.', 'Không tìm thấy task #9999.'],
+      ['/api/project/select', { path: '' }, 'Choose a project folder path.', 'Vui lòng chọn đường dẫn thư mục dự án.'],
+      ['/api/hub/task', { title: '', toAi: 'claude' }, 'The task needs a title.', 'Task cần có tiêu đề.'],
+      ['/api/pipeline/start', { projectDir: A, workingDir: A, goal: '', steps: [] }, 'Enter the overall goal.', 'Vui lòng nhập mục tiêu tổng thể (goal).'],
+    ];
+    for (const [route, body, english] of refusals) assert.equal(await refusal(route, body), english);
+    for (const { app: desktop, cli } of (await app.state()).channels) assert.match(desktop.label + cli.label, /^[\x20-\x7e]*$/);
+    await app.post('/api/language', { language: 'vi' });
+    for (const [route, body, , vietnamese] of refusals) assert.equal(await refusal(route, body), vietnamese);
+    await app.quit();
+  });
+
+  await test('switching from project A to B blocks cross-project complete_task and taskId-bound save_checkpoint', async () => {
+    const app = await (await ws.app()).start();
+    const [A, B] = [ws.project('drift-a'), ws.project('drift-b')];
+    await app.selectProject(A);
+    const { task: taskA } = await app.post('/api/hub/task', { title: 'Task in A', fromAi: 'user', toAi: 'claude' });
+
+    await app.selectProject(B);
+    const mcp = await app.mcp();
+    const cpB = await mcp.call('save_checkpoint', { ai: 'codex', projectDir: B, summary: 'Keep B intact' });
+
+    // Switching to B: complete_task for A's task returns TASK_OTHER_PROJECT.
+    await assert.rejects(
+      mcp.call('complete_task', { id: taskA.id, completedBy: 'claude', resultSummary: 'From A' }),
+      /belongs to another project|TASK_OTHER_PROJECT/,
+    );
+    // save_checkpoint with whitespace-only / invalid / non-existent taskId must be rejected and leave B unchanged.
+    for (const badId of ['   ', '\t', '', 'task-999999', 999999]) {
+      await assert.rejects(
+        mcp.call('save_checkpoint', { ai: 'claude', taskId: badId, summary: 'Whitespace or bad taskId' }),
+        /Invalid|TASK_NOT_FOUND|INVALID_ARGUMENT|too_small|Small/i,
+        `expected HTTP MCP rejection for taskId=${JSON.stringify(badId)}`,
+      );
+      assert.equal((await mcp.call('get_handoff_context', { projectDir: B })).latestCheckpoint.id, cpB.id);
+    }
+    // save_checkpoint bound with A's taskId must be rejected and leave B unchanged.
+    await assert.rejects(
+      mcp.call('save_checkpoint', { ai: 'claude', taskId: taskA.id, summary: 'Accidental A into B' }),
+      /belongs to another project|TASK_OTHER_PROJECT/,
+    );
+    // save_checkpoint passing closed projectDir=A explicitly must be rejected with PROJECT_NOT_OPEN.
+    await assert.rejects(
+      mcp.call('save_checkpoint', { ai: 'claude', projectDir: A, taskId: taskA.id, summary: 'Explicit closed A' }),
+      /not open|PROJECT_NOT_OPEN/,
+    );
+    assert.equal((await mcp.call('get_handoff_context', { projectDir: B })).latestCheckpoint.id, cpB.id);
+    assert.equal((await mcp.call('get_handoff_context', { projectDir: B })).latestCheckpoint.summary, 'Keep B intact');
+
+    // Re-opening A lets both complete_task and taskId-bound save_checkpoint succeed at A.
+    await app.selectProject(A);
+    const done = await mcp.call('complete_task', { id: taskA.id, completedBy: 'claude', projectDir: A, resultSummary: 'Done at A' });
+    assert.equal(done.task.status, 'done');
+    const cpA = await mcp.call('save_checkpoint', { ai: 'claude', projectDir: A, taskId: taskA.id, summary: 'Saved at A' });
+    assert.equal((await mcp.call('get_handoff_context', { projectDir: A })).latestCheckpoint.id, cpA.id);
+    await app.quit();
   });
 
   await test('headless mode without AI_HANDOFF_TEST_NOTIFY_LOG skips Windows toast cleanly', async () => {

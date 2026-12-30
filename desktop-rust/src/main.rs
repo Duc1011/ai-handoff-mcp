@@ -11,6 +11,7 @@ mod courier;
 mod env_config;
 mod hub;
 mod icon;
+mod messages;
 mod notify;
 mod pipeline;
 mod process;
@@ -184,6 +185,23 @@ fn open_window(event_loop: &EventLoop<AppEvent>, port: u16, start_minimized: boo
     Ok((window, webview))
 }
 
+/// Labels for the system tray menu matching the active language and server state.
+fn tray_labels(lang: &str, server_active: bool) -> (&'static str, &'static str, &'static str) {
+    if lang == "en" {
+        (
+            "Open window",
+            if server_active { "Stop Local MCP" } else { "Start Local MCP" },
+            "Quit",
+        )
+    } else {
+        (
+            "Mở cửa sổ",
+            if server_active { "Dừng Local MCP" } else { "Khởi động Local MCP" },
+            "Thoát hẳn",
+        )
+    }
+}
+
 fn run_window(start_minimized: bool) -> Result<(), String> {
     let Some(root_dir) = claim_installation()? else {
         return Ok(());
@@ -211,10 +229,12 @@ fn run_window(start_minimized: bool) -> Result<(), String> {
     let (window, webview) = opened?;
     backend.window_opened();
 
+    let mut current_lang = backend.current_language();
+    let (open_label, toggle_label, quit_label) = tray_labels(&current_lang, false);
     let tray_menu = Menu::new();
-    let item_open = MenuItem::new("Mở cửa sổ", true, None);
-    let item_toggle = MenuItem::new("Khởi động Local MCP", true, None);
-    let item_quit = MenuItem::new("Thoát hẳn", true, None);
+    let item_open = MenuItem::new(open_label, true, None);
+    let item_toggle = MenuItem::new(toggle_label, true, None);
+    let item_quit = MenuItem::new(quit_label, true, None);
     let (open_id, toggle_id, quit_id) = (item_open.id().clone(), item_toggle.id().clone(), item_quit.id().clone());
     let _ = tray_menu.append_items(&[&item_open, &item_toggle, &PredefinedMenuItem::separator(), &item_quit]);
 
@@ -272,17 +292,25 @@ fn run_window(start_minimized: bool) -> Result<(), String> {
                 AppEvent::ToggleServer => backend.toggle_server(),
                 AppEvent::ServerStateChanged => {
                     let active = backend.is_server_active();
-                    item_toggle.set_text(if active { "Dừng Local MCP" } else { "Khởi động Local MCP" });
+                    item_toggle.set_text(tray_labels(&current_lang, active).1);
+                }
+                AppEvent::LanguageChanged(lang) => {
+                    current_lang = lang;
+                    let (open_label, toggle_label, quit_label) =
+                        tray_labels(&current_lang, backend.is_server_active());
+                    item_open.set_text(open_label);
+                    item_toggle.set_text(toggle_label);
+                    item_quit.set_text(quit_label);
                 }
                 AppEvent::OpenUrl(url) => open_external_url(&url),
                 AppEvent::PickFolder { title, reply_tx } => {
                     let picked = rfd::FileDialog::new().set_title(title).set_parent(&window).pick_folder();
                     let _ = reply_tx.send(picked);
                 }
-                AppEvent::PickImages { start_dir, reply_tx } => {
+                AppEvent::PickImages { title, filter_name, start_dir, reply_tx } => {
                     let mut dialog = rfd::FileDialog::new()
-                        .set_title("Chọn hình ảnh đính kèm")
-                        .add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "gif"])
+                        .set_title(title)
+                        .add_filter(filter_name, &["png", "jpg", "jpeg", "webp", "gif"])
                         .set_parent(&window);
                     if let Some(dir) = start_dir {
                         dialog = dialog.set_directory(dir);

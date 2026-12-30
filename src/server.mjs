@@ -108,7 +108,13 @@ export async function startServer(argv = process.argv.slice(2)) {
   const httpServer = http.createServer(async (req, res) => {
     try {
       const hostHeader = req.headers?.host || `${config.host}:${config.port}`;
-      const reqUrl = new URL(req.url || '/', `http://${hostHeader}`);
+      let reqUrl;
+      try {
+        reqUrl = new URL(req.url || '/', `http://${hostHeader}`);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid Host header or request URL' });
+        return;
+      }
       const pathname = reqUrl.pathname;
 
       // Health check (public, no auth required)

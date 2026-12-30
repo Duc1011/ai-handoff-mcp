@@ -2,7 +2,15 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isLoopbackHost } from './config.mjs';
 
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-const FORWARDING_HEADERS = ['cf-connecting-ip', 'x-forwarded-for', 'x-real-ip', 'forwarded'];
+const FORWARDING_HEADERS = [
+  'cf-connecting-ip',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
+  'true-client-ip',
+  'forwarded',
+];
 const SESSION_HEADER = 'x-dashboard-session';
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const TICKET_TTL_MS = 60 * 1000;
@@ -798,7 +806,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       '<article class="task-card">' +
         '<div class="task-top">' +
           '<span class="task-id">#' + escapeHtml(task.id) + '</span>' +
-          (STATE_LABELS[task.status] ? '<span class="state-tag state-' + task.status + '">' + STATE_LABELS[task.status] + '</span>' : '') +
+          (Object.hasOwn(STATE_LABELS, task.status) ? '<span class="state-tag state-' + task.status + '">' + STATE_LABELS[task.status] + '</span>' : '') +
           '<span class="prio prio-' + prioClass + '">' + escapeHtml(prioText) + '</span>' +
         '</div>' +
         (view === 'all' ? '<div class="muted" style="font-size:11px">' + escapeHtml(projectLabel(task)) + '</div>' : '') +
@@ -971,8 +979,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     const grouped = { pending: [], in_progress: [], done: [] };
     for (const t of tasks) {
-      if (grouped[t.status]) grouped[t.status].push(t);
-      else if (STATE_LABELS[t.status]) grouped.done.push(t);
+      if (Object.hasOwn(grouped, t.status)) grouped[t.status].push(t);
+      else if (Object.hasOwn(STATE_LABELS, t.status)) grouped.done.push(t);
     }
     const prioRank = { urgent: 4, high: 3, normal: 2, low: 1 };
     const sortActive = (a, b) => ((prioRank[b.priority] || 0) - (prioRank[a.priority] || 0)) || (a.id - b.id);

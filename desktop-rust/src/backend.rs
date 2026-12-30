@@ -12,6 +12,7 @@ use crate::env_config::{
     upgrade_env_file, write_env_config, DetectedSensitive, EnvConfig, PublicConfig, UpgradeNotice,
 };
 use crate::hub::{read_recent_audit, Checkpoint, HubSnapshot, HubStore, DAMAGED_MESSAGE};
+use crate::messages::localize;
 use crate::notify::TaskNotifyWatcher;
 use crate::pipeline::{CliPayload, PipelineManager};
 use crate::process::{for_each_line, hide_window, kill_and_reap, kill_process_tree};
@@ -52,9 +53,10 @@ pub enum AppEvent {
     ToggleServer,
     Quit,
     ServerStateChanged,
+    LanguageChanged(String),
     OpenUrl(String),
     PickFolder { title: &'static str, reply_tx: Sender<Option<PathBuf>> },
-    PickImages { start_dir: Option<String>, reply_tx: Sender<Vec<PathBuf>> },
+    PickImages { title: &'static str, filter_name: &'static str, start_dir: Option<String>, reply_tx: Sender<Vec<PathBuf>> },
 }
 
 struct LogBuffer {
@@ -84,12 +86,14 @@ struct ServerProcess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingOpenTask {
+    pub event_id: u64,
     pub id: u64,
     pub project_dir: String,
 }
 
 struct InnerState {
     next_gen: u64,
+    next_notify_event_id: u64,
     /// Start in progress. It ends early when this no longer holds its number.
     starting: Option<u64>,
     server: Option<ServerProcess>,
@@ -164,6 +168,7 @@ struct StatePayload {
     autostart_elsewhere: Option<String>,
     autostart_server: bool,
     notifications_enabled: bool,
+    language: String,
     pending_open_task: Option<PendingOpenTask>,
     project_context: Option<ProjectContextSnapshot>,
     latest_checkpoint: Option<Checkpoint>,
@@ -240,6 +245,7 @@ impl Backend {
 
         let hub = Arc::new(HubStore::new(&data_dir));
         let notify_watcher = TaskNotifyWatcher::new(cfg.notifications_enabled, headless);
+        notify_watcher.set_language(&cfg.language);
         let backend = Arc::new(Self {
             server_file: root_dir.join("src").join("server.mjs"),
             root_dir,
@@ -254,6 +260,7 @@ impl Backend {
             env_gate: Mutex::new(()),
             inner: Mutex::new(InnerState {
                 next_gen: 1,
+                next_notify_event_id: 0,
                 starting: None,
                 server: None,
                 start_problem: None,
@@ -278,14 +285,23 @@ impl Backend {
         Ok(backend)
     }
 
+    pub fn current_language(&self) -> String {
+        self.config().map(|c| c.language).unwrap_or_else(|_| "vi".to_string())
+    }
+
     pub fn start_notify_watcher(self: &Arc<Self>, _manager_port: u16) {
         let on_activate = {
             let me = Arc::clone(self);
             Arc::new(move |task_id: u64, project_dir: String| {
-                me.lock().pending_open_task = Some(PendingOpenTask {
+                let mut st = me.lock();
+                st.next_notify_event_id += 1;
+                let event_id = st.next_notify_event_id;
+                st.pending_open_task = Some(PendingOpenTask {
+                    event_id,
                     id: task_id,
                     project_dir,
                 });
+                drop(st);
                 (me.notify)(AppEvent::FocusWindow);
                 me.emit_state_changed();
             })
@@ -332,10 +348,23 @@ impl Backend {
         backup: bool,
         apply: impl FnOnce(&mut EnvConfig) -> Result<(), ApiError>,
     ) -> Result<Option<String>, ApiError> {
+        self.change_config_then(backup, apply, |_| {})
+    }
+
+    /// Change the settings and run `after` while still holding `env_gate`, keeping runtime state in
+    /// the same order as `.env`.
+    fn change_config_then(
+        &self,
+        backup: bool,
+        apply: impl FnOnce(&mut EnvConfig) -> Result<(), ApiError>,
+        after: impl FnOnce(&EnvConfig),
+    ) -> Result<Option<String>, ApiError> {
         let _gate = self.env_gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cfg = self.config()?;
         apply(&mut cfg)?;
-        write_env_config(&self.env_file, &cfg, backup).map_err(internal)
+        let backup_path = write_env_config(&self.env_file, &cfg, backup).map_err(internal)?;
+        after(&cfg);
+        Ok(backup_path)
     }
 
     /// Settings together with the open project, or a message asking for one.
@@ -704,11 +733,20 @@ impl Backend {
             Ok(snapshot) => (snapshot, None),
             Err(err) => (HubSnapshot::default(), Some(err)),
         };
-        let cli = self.pipeline.snapshot();
+        let mut cli = self.pipeline.snapshot();
         let (autostart_enabled, autostart_elsewhere) = self.autostart_state();
         let audit = read_recent_audit(&self.data_dir, 100);
         let detected_sensitive = detect_sensitive_paths(&self.env_file);
         let running = self.running();
+        let language = cfg.language.clone();
+        let say = |message: String| localize(&language, &message);
+        cli.pipeline.error = cli.pipeline.error.take().map(say);
+        let mut channels = router::channels(&cli.tools);
+        for channel in &mut channels {
+            for way in [&mut channel.app, &mut channel.cli] {
+                way.label = say(std::mem::take(&mut way.label));
+            }
+        }
         let st = self.lock();
 
         Ok(StatePayload {
@@ -717,21 +755,22 @@ impl Backend {
             missing_project: cfg.active_project.clone().filter(|_| active_project.is_none()),
             active_project,
             running,
-            last_error: st.last_error.clone(),
+            last_error: say(st.last_error.clone()),
             config: cfg.to_public(),
-            channels: router::channels(&cli.tools),
+            channels,
             channels_scanned: st.channels_scanned,
             fallback_order: cfg.fallback_order,
             autostart_enabled,
             autostart_elsewhere,
             autostart_server: cfg.autostart_server,
             notifications_enabled: cfg.notifications_enabled,
+            language: cfg.language,
             pending_open_task: st.pending_open_task.clone(),
             project_context,
             latest_checkpoint: hub.latest_checkpoint.clone(),
             hub,
             hub_damaged: hub_error.as_deref() == Some(DAMAGED_MESSAGE),
-            hub_error,
+            hub_error: hub_error.map(say),
             upgrade_notice: st.upgrade_notice.clone(),
             audit,
             cli,

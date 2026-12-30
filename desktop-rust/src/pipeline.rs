@@ -72,6 +72,9 @@ pub struct StartPipelineRequest {
     /// Existing handoff task that a one-step run works on.
     #[serde(skip)]
     pub task_id: Option<u64>,
+    /// Active UI/config language (`"vi"` or `"en"`) captured when starting the run.
+    #[serde(skip)]
+    pub language: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +317,7 @@ impl PipelineManager {
                 auto_approve: req.auto_approve.unwrap_or(false),
                 project_dir: req.project_dir,
                 task_id: req.task_id,
+                language: crate::env_config::normalize_language(Some(&req.language)),
             },
             tools,
         )
@@ -389,6 +393,7 @@ impl PipelineManager {
             step_timeout: plan.step_timeout,
             auto_approve: plan.auto_approve,
             project_dir: plan.project_dir,
+            language: plan.language,
         };
         let finished = WorkerGuard(Arc::clone(&self.inner), Arc::clone(&self.worker_done));
         thread::spawn(move || {
@@ -409,6 +414,7 @@ struct Plan {
     auto_approve: bool,
     project_dir: String,
     task_id: Option<u64>,
+    language: String,
 }
 
 /// Announces the end of a run however the worker thread ends.
@@ -439,6 +445,7 @@ struct Run {
     step_timeout: Duration,
     auto_approve: bool,
     project_dir: String,
+    language: String,
 }
 
 impl Run {
@@ -545,9 +552,11 @@ impl Run {
     ) -> (Option<i32>, StepEnd) {
         let ai = tool.id.as_str();
         let step_num = idx + 1;
+        let en = self.language == "en";
         let failed = |message: String| StepEnd::Failed { for_log: message.clone(), message };
 
-        let prompt = build_step_prompt(
+        let prompt = build_step_prompt_for_lang(
+            &self.language,
             &self.goal,
             step_num,
             self.total,
@@ -559,7 +568,7 @@ impl Run {
         );
         let reply = (tool.program == agy::PROGRAM).then(|| Arc::new(Mutex::new(agy::Reply::default())));
         let input = match reply {
-            Some(_) => agy::message(&prompt, self.auto_approve),
+            Some(_) => agy::message_for_lang(&prompt, self.auto_approve, &self.language),
             None => prompt,
         };
         let codex_out_file = (ai == "codex")
@@ -578,7 +587,14 @@ impl Run {
         let started = Instant::now();
         let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(err) => return (None, failed(format!("Không thể khởi chạy {}: {}", tool.name, err))),
+            Err(err) => {
+                let msg = if en {
+                    format!("Could not start {}: {}", tool.name, err)
+                } else {
+                    format!("Không thể khởi chạy {}: {}", tool.name, err)
+                };
+                return (None, failed(msg));
+            }
         };
 
         // Write the message from its own thread so a full pipe cannot block the step.
@@ -602,19 +618,35 @@ impl Run {
                 Ok(None) => {}
                 Err(err) => {
                     kill_and_reap(&mut child);
-                    return (None, failed(format!("Lỗi theo dõi tiến trình {}: {}", ai, err)));
+                    let msg = if en {
+                        format!("Error monitoring {} process: {}", ai, err)
+                    } else {
+                        format!("Lỗi theo dõi tiến trình {}: {}", ai, err)
+                    };
+                    return (None, failed(msg));
                 }
             }
             if self.is_cancelled() {
                 cut_short = Some(StepEnd::Cancelled);
             } else if started.elapsed() >= self.step_timeout {
-                cut_short = Some(failed(format!(
-                    "Quá thời gian chờ ({}s) ở bước {}/{} ({}).",
-                    self.step_timeout.as_secs(),
-                    step_num,
-                    self.total,
-                    ai
-                )));
+                let msg = if en {
+                    format!(
+                        "Timed out ({}s) at step {}/{} ({}).",
+                        self.step_timeout.as_secs(),
+                        step_num,
+                        self.total,
+                        ai
+                    )
+                } else {
+                    format!(
+                        "Quá thời gian chờ ({}s) ở bước {}/{} ({}).",
+                        self.step_timeout.as_secs(),
+                        step_num,
+                        self.total,
+                        ai
+                    )
+                };
+                cut_short = Some(failed(msg));
             }
             if cut_short.is_some() {
                 kill_and_reap(&mut child);
@@ -648,10 +680,14 @@ impl Run {
 
         let text = |buf: &Arc<Mutex<Vec<u8>>>| strip_ansi(&String::from_utf8_lossy(&buf.lock().unwrap())).trim().to_string();
         let code = exit_code.map_or("?".to_string(), |c| c.to_string());
-        let exited = format!("Bước {}/{} ({}) thoát với mã {}.", step_num, self.total, tool.program, code);
+        let exited = if en {
+            format!("Step {}/{} ({}) exited with code {}.", step_num, self.total, tool.program, code)
+        } else {
+            format!("Bước {}/{} ({}) thoát với mã {}.", step_num, self.total, tool.program, code)
+        };
         // What the CLI said, and the app's own words for the problem if there was one.
         let (output, problem) = match &reply {
-            Some(reply) => reply.lock().unwrap().outcome(exit_code, &text(&stderr), exited),
+            Some(reply) => reply.lock().unwrap().outcome_for_lang(exit_code, &text(&stderr), exited, &self.language),
             None => {
                 let output = codex_summary
                     .or_else(|| Some(text(&stdout)).filter(|s| !s.is_empty()))
@@ -662,14 +698,21 @@ impl Run {
         let summary = trim_tail_chars(&output, MAX_SUMMARY_CHARS);
         let Some(for_log) = problem else {
             let summary = match summary.is_empty() {
-                true => format!("{} đã hoàn thành bước {}/{} (exit 0).", tool.program, step_num, self.total),
+                true => {
+                    if en {
+                        format!("{} completed step {}/{} (exit 0).", tool.program, step_num, self.total)
+                    } else {
+                        format!("{} đã hoàn thành bước {}/{} (exit 0).", tool.program, step_num, self.total)
+                    }
+                }
                 false => summary,
             };
             return (exit_code, StepEnd::Done { summary });
         };
         let said = truncate_chars(&summary, 280);
         let mut message = for_log.clone();
-        for part in [said.as_str(), if tool.program == "gemini" { GEMINI_CLI_NOTE } else { "" }] {
+        let gemini_note = if tool.program == "gemini" { gemini_cli_note(&self.language) } else { "" };
+        for part in [said.as_str(), gemini_note] {
             if !part.is_empty() {
                 message.push(' ');
                 message.push_str(part);
@@ -717,11 +760,17 @@ impl Run {
         started: Instant,
         end: StepEnd,
     ) {
+        let en = self.language == "en";
         if let Some(id) = task_id {
             let saved = match &end {
                 StepEnd::Done { summary } => self.hub.complete_task(id, ai, summary),
                 StepEnd::Failed { message, .. } => self.hub.end_task(id, ai, Ending::Failed, message),
-                StepEnd::Cancelled => self.hub.end_task(id, ai, Ending::Cancelled, "Người dùng đã dừng CLI."),
+                StepEnd::Cancelled => self.hub.end_task(
+                    id,
+                    ai,
+                    Ending::Cancelled,
+                    if en { "User stopped CLI." } else { "Người dùng đã dừng CLI." },
+                ),
             };
             if let Err(err) = saved {
                 self.log(&format!("[ERROR] Chưa cập nhật được task #{}: {}", id, err));
@@ -845,6 +894,7 @@ pub fn validate_working_dir(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_step_prompt(
     goal: &str,
     step_index: usize,
@@ -855,45 +905,103 @@ pub fn build_step_prompt(
     previous_summary: Option<&str>,
     working_dir: &str,
 ) -> String {
-    let mut parts = Vec::new();
-    parts.push(format!(
-        "=== AI HANDOFF PIPELINE — BƯỚC {}/{} ({}) ===",
+    build_step_prompt_for_lang(
+        "vi",
+        goal,
         step_index,
         total_steps,
-        ai.to_uppercase()
+        ai,
+        instruction,
+        previous_ai,
+        previous_summary,
+        working_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_step_prompt_for_lang(
+    lang: &str,
+    goal: &str,
+    step_index: usize,
+    total_steps: usize,
+    ai: &str,
+    instruction: &str,
+    previous_ai: Option<&str>,
+    previous_summary: Option<&str>,
+    working_dir: &str,
+) -> String {
+    let en = lang == "en";
+    let mut parts = Vec::new();
+    parts.push(if en {
+        format!(
+            "=== AI HANDOFF PIPELINE — STEP {}/{} ({}) ===",
+            step_index,
+            total_steps,
+            ai.to_uppercase()
+        )
+    } else {
+        format!(
+            "=== AI HANDOFF PIPELINE — BƯỚC {}/{} ({}) ===",
+            step_index,
+            total_steps,
+            ai.to_uppercase()
+        )
+    });
+    parts.push(format!(
+        "{}: {}",
+        if en { "Working directory" } else { "Thư mục làm việc" },
+        working_dir
     ));
-    parts.push(format!("Thư mục làm việc: {}", working_dir));
     parts.push(String::new());
-    parts.push("Mục tiêu tổng thể:".to_string());
+    parts.push(if en { "Overall goal:".to_string() } else { "Mục tiêu tổng thể:".to_string() });
     parts.push(goal.trim().to_string());
 
     if step_index > 1 {
         if let Some(prev_sum) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
             parts.push(String::new());
-            parts.push(format!(
-                "Bàn giao từ bước trước ({}):",
-                previous_ai.unwrap_or("ai")
-            ));
+            parts.push(if en {
+                format!(
+                    "Handoff from previous step ({}):",
+                    previous_ai.unwrap_or("ai")
+                )
+            } else {
+                format!(
+                    "Bàn giao từ bước trước ({}):",
+                    previous_ai.unwrap_or("ai")
+                )
+            });
             parts.push(prev_sum.to_string());
         }
     }
 
     if !instruction.trim().is_empty() {
         parts.push(String::new());
-        parts.push("Nhiệm vụ riêng cho bước này:".to_string());
+        parts.push(if en {
+            "Instruction for this step:".to_string()
+        } else {
+            "Nhiệm vụ riêng cho bước này:".to_string()
+        });
         parts.push(instruction.trim().to_string());
     }
 
     parts.push(String::new());
     if step_index < total_steps {
         parts.push(
-            "Khi hoàn thành, hãy kết thúc bằng một đoạn tóm tắt ngắn gọn (những gì đã làm, file đã sửa, lưu ý/rủi ro) để bàn giao cho bước kế tiếp."
-                .to_string(),
+            if en {
+                "When finished, end with a concise summary (what was done, modified files, notes/risks) to hand off to the next step."
+            } else {
+                "Khi hoàn thành, hãy kết thúc bằng một đoạn tóm tắt ngắn gọn (những gì đã làm, file đã sửa, lưu ý/rủi ro) để bàn giao cho bước kế tiếp."
+            }
+            .to_string(),
         );
     } else {
         parts.push(
-            "Đây là bước cuối cùng. Hãy kiểm tra lại kết quả và kết thúc bằng bản tóm tắt tổng thể."
-                .to_string(),
+            if en {
+                "This is the final step. Verify the results and end with an overall summary."
+            } else {
+                "Đây là bước cuối cùng. Hãy kiểm tra lại kết quả và kết thúc bằng bản tóm tắt tổng thể."
+            }
+            .to_string(),
         );
     }
 
@@ -1018,6 +1126,12 @@ const KNOWN_CLIS: [(&str, &[(&str, &str)]); 3] = [
 
 pub const GEMINI_CLI_NOTE: &str =
     "Google đã ngừng Gemini CLI cho tài khoản cá nhân từ 18/6/2026, nên hãy cài Antigravity CLI (agy).";
+pub const GEMINI_CLI_NOTE_EN: &str =
+    "Google discontinued Gemini CLI for personal accounts on 2026-06-18; please install Antigravity CLI (agy).";
+
+fn gemini_cli_note(lang: &str) -> &'static str {
+    if lang == "en" { GEMINI_CLI_NOTE_EN } else { GEMINI_CLI_NOTE }
+}
 
 fn detect_all_clis() -> Vec<CliToolInfo> {
     let lookups = KNOWN_CLIS.map(|(id, programs)| thread::spawn(move || detect_cli(id, programs)));
@@ -1256,6 +1370,7 @@ mod tests {
                 auto_approve: false,
                 project_dir: self.dir.path().to_string_lossy().to_string(),
                 task_id: Some(self.task_id),
+                language: "vi".to_string(),
             };
             self.manager.launch(plan, vec![tool]).expect("launch");
         }
@@ -1404,6 +1519,40 @@ mod tests {
         assert!(second.contains("Created design doc in docs/auth.md"));
         assert!(second.contains("Implement JWT middleware"));
         assert!(second.contains("bước cuối cùng"));
+
+        let en_first = build_step_prompt_for_lang(
+            "en",
+            "Build auth module",
+            1,
+            2,
+            "claude",
+            "Draft architecture",
+            None,
+            None,
+            r"C:\work\app",
+        );
+        assert!(en_first.contains("STEP 1/2 (CLAUDE)"));
+        assert!(en_first.contains("Working directory:"));
+        assert!(en_first.contains("Overall goal:"));
+        assert!(en_first.contains("Instruction for this step:"));
+        assert!(en_first.contains("to hand off to the next step."));
+        assert!(!en_first.contains("BƯỚC"));
+        assert!(!en_first.contains("Thư mục làm việc"));
+
+        let en_second = build_step_prompt_for_lang(
+            "en",
+            "Build auth module",
+            2,
+            2,
+            "codex",
+            "Implement middleware",
+            Some("claude"),
+            Some("Design ready"),
+            r"C:\work\app",
+        );
+        assert!(en_second.contains("STEP 2/2 (CODEX)"));
+        assert!(en_second.contains("Handoff from previous step (claude):"));
+        assert!(en_second.contains("This is the final step."));
     }
 
     #[test]

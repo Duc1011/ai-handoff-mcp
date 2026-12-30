@@ -7,6 +7,7 @@ use crate::chats::{codex_chat_link, is_chat_id, link_scheme, new_chat_link, Unse
 use crate::context::{self, ProjectContextSnapshot};
 use crate::env_config::EnvConfig;
 use crate::hub::{append_audit_event, CreateTaskInput, Ending};
+use crate::messages::localize;
 use crate::pipeline::{PipelineStepInput, StartPipelineRequest, MAX_STEP_TIMEOUT_SEC};
 use crate::project::folder_name;
 use crate::router;
@@ -51,7 +52,9 @@ impl Backend {
             mode if mode.is_empty() || (mode == "custom" && instruction.is_empty()) => "review".to_string(),
             mode => mode,
         };
-        let mode_label = context::mode_label_vi(&mode);
+        let lang = cfg.language.as_str();
+        let en = lang == "en";
+        let mode_label = context::mode_label(&mode, lang);
         let order = router::parse_request_order(order(body).as_deref(), &cfg.fallback_order);
 
         // Files may have moved since they were picked: only name images the AI can really open.
@@ -76,9 +79,23 @@ impl Backend {
                 || {
                     if snapshot.change_source == "last_commit" {
                         match snapshot.last_commit_ref.as_deref() {
-                            Some(r) if !r.trim().is_empty() => format!("Auto-context (commit mới nhất: {})", r.trim()),
-                            _ => "Auto-context (commit mới nhất)".to_string(),
+                            Some(r) if !r.trim().is_empty() => {
+                                if en {
+                                    format!("Auto-context (latest commit: {})", r.trim())
+                                } else {
+                                    format!("Auto-context (commit mới nhất: {})", r.trim())
+                                }
+                            }
+                            _ => {
+                                if en {
+                                    "Auto-context (latest commit)".to_string()
+                                } else {
+                                    "Auto-context (commit mới nhất)".to_string()
+                                }
+                            }
                         }
+                    } else if en {
+                        format!("Auto-context ({} files)", snapshot.changed_files.len())
                     } else {
                         format!("Auto-context ({} file)", snapshot.changed_files.len())
                     }
@@ -109,7 +126,8 @@ impl Backend {
 
         let some = |s: &'_ str| (!s.trim().is_empty()).then(|| s.to_string());
         let message = |style: &str| {
-            context::build_switch_prompt(
+            context::build_switch_prompt_for_lang(
+                lang,
                 &target_ai,
                 &mode,
                 style,
@@ -131,7 +149,12 @@ impl Backend {
             // and MCP calls can need one. So this message brings along what the AI would ask Local MCP for.
             let brief = self.hub.snapshot(&project).map_err(internal)?.brief;
             cli_prompt = message("cli");
-            for (label, text) in [("Mục tiêu của dự án", &brief.goal), ("Quy tắc của dự án", &brief.rules)] {
+            let brief_labels = if en {
+                [("Project goal", &brief.goal), ("Project rules", &brief.rules)]
+            } else {
+                [("Mục tiêu của dự án", &brief.goal), ("Quy tắc của dự án", &brief.rules)]
+            };
+            for (label, text) in brief_labels {
                 if !text.trim().is_empty() {
                     cli_prompt.push_str(&format!("\n{}: {}", label, text.trim()));
                 }
@@ -139,12 +162,24 @@ impl Backend {
         }
         let bare = ProjectContextSnapshot { project_dir: project.clone(), ..Default::default() };
         let short = |note: &str, images: &[String]| {
-            context::build_switch_prompt(&target_ai, &mode, "mcp", &bare, None, None, &[], &[], None, note, images, Some(task.id))
+            context::build_switch_prompt_for_lang(lang, &target_ai, &mode, "mcp", &bare, None, None, &[], &[], None, note, images, Some(task.id))
         };
         let in_task = match (instruction.is_empty(), images.is_empty()) {
             (true, true) => String::new(),
-            (_, true) => format!("nằm trong nextSteps của task #{}.", task.id),
-            (_, false) => format!("nằm trong nextSteps của task #{}, ảnh đính kèm ở filesChanged.", task.id),
+            (_, true) => {
+                if en {
+                    format!("is in nextSteps of task #{}.", task.id)
+                } else {
+                    format!("nằm trong nextSteps của task #{}.", task.id)
+                }
+            }
+            (_, false) => {
+                if en {
+                    format!("is in nextSteps of task #{}, attached images are in filesChanged.", task.id)
+                } else {
+                    format!("nằm trong nextSteps của task #{}, ảnh đính kèm ở filesChanged.", task.id)
+                }
+            }
         };
         let messages = [prompt.clone(), short(instruction, &images), short(&in_task, &[])];
         let handoff = Handoff {
@@ -163,21 +198,33 @@ impl Backend {
         let (mut used, mut unsure, mut refused, mut order) = (None, None, None, order);
         if picked_chat && order.iter().any(|channel| channel == "app") {
             let title = match text(body, "chatTitle") {
-                "" => "đã chọn".to_string(),
+                "" => {
+                    if en { "selected".to_string() } else { "đã chọn".to_string() }
+                }
                 title => format!("“{}”", title),
             };
             match self.send_to_chat(&handoff, chat, &title) {
                 Ok(message) => {
-                    attempts.push(json!({ "channel": "chat", "ok": true, "reason": "đã gửi" }));
+                    attempts.push(json!({ "channel": "chat", "ok": true, "reason": if en { "sent" } else { "đã gửi" } }));
                     used = Some(("chat", message));
                 }
                 Err(Unsent::Unsure(reason)) => {
+                    let reason = localize(lang, &reason);
                     attempts.push(json!({ "channel": "chat", "ok": false, "reason": reason }));
-                    unsure = Some(format!("Chưa chắc lời nhắn đã tới chat {}: {}. Hãy xem chat đó trước khi gửi lại.", title, reason));
+                    unsure = Some(if en {
+                        format!("Delivery to chat {} is uncertain: {}. Check that chat before sending again.", title, reason)
+                    } else {
+                        format!("Chưa chắc lời nhắn đã tới chat {}: {}. Hãy xem chat đó trước khi gửi lại.", title, reason)
+                    });
                 }
                 Err(Unsent::No(reason)) => {
+                    let reason = localize(lang, &reason);
                     attempts.push(json!({ "channel": "chat", "ok": false, "reason": reason }));
-                    refused = Some(format!("Chưa gửi được vào chat {}: {}.", title, reason));
+                    refused = Some(if en {
+                        format!("Could not send to chat {}: {}.", title, reason)
+                    } else {
+                        format!("Chưa gửi được vào chat {}: {}.", title, reason)
+                    });
                 }
             }
             // The user wants it in this chat: pasting it there is the way out, not a run in the background.
@@ -190,11 +237,11 @@ impl Backend {
             };
             match opened {
                 Ok(message) => {
-                    attempts.push(json!({ "channel": channel, "ok": true, "reason": "đã mở" }));
+                    attempts.push(json!({ "channel": channel, "ok": true, "reason": if en { "opened" } else { "đã mở" } }));
                     used = Some((channel.as_str(), message));
                     break;
                 }
-                Err(reason) => attempts.push(json!({ "channel": channel, "ok": false, "reason": reason })),
+                Err(reason) => attempts.push(json!({ "channel": channel, "ok": false, "reason": localize(lang, &reason) })),
             }
         }
         let message = match (&used, &unsure) {
@@ -217,35 +264,56 @@ impl Backend {
     }
 
     fn open_app(&self, handoff: &Handoff, new_chat: bool) -> Result<String, String> {
+        let en = handoff.cfg.language == "en";
         self.scan_channels_once();
         let tools = self.pipeline.snapshot().tools;
         let channel = router::channels(&tools).into_iter().find(|c| c.id == handoff.target_ai);
         let Some((app, target)) = channel.and_then(|c| c.app.target.clone().map(|target| (c.app, target))) else {
-            return Err("không có trên máy".to_string());
+            return Err(if en { "not installed".to_string() } else { "không có trên máy".to_string() });
         };
-        self.copy(handoff.prompt).map_err(|e| format!("lỗi clipboard: {}", e))?;
+        self.copy(handoff.prompt).map_err(|e| {
+            if en { format!("clipboard error: {}", localize("en", &e)) } else { format!("lỗi clipboard: {}", e) }
+        })?;
         if new_chat && self.opens_new_chat(handoff.target_ai) {
             let link = new_chat_link(handoff.target_ai, handoff.project, handoff.messages);
             if link.is_some_and(|link| router::open_link(&link).is_ok()) {
-                return Ok(format!(
-                    "Đã mở chat mới trong {} với lời nhắn điền sẵn: xem lại rồi bấm Enter. Nếu ô chat còn trống, bấm Ctrl+V.",
-                    app.label
-                ));
+                return Ok(if en {
+                    format!(
+                        "Opened a new chat in {} with the prompt pre-filled: review and press Enter. If the input box is empty, press Ctrl+V.",
+                        app.label
+                    )
+                } else {
+                    format!(
+                        "Đã mở chat mới trong {} với lời nhắn điền sẵn: xem lại rồi bấm Enter. Nếu ô chat còn trống, bấm Ctrl+V.",
+                        app.label
+                    )
+                });
             }
         }
         router::launch_app_target(&target)?;
-        Ok(format!("Đã mở {} & chép sẵn lời nhắn bàn giao — bấm Ctrl+V + Enter", app.label))
+        Ok(if en {
+            format!("Opened {} & copied the handoff prompt — press Ctrl+V + Enter", app.label)
+        } else {
+            format!("Đã mở {} & chép sẵn lời nhắn bàn giao — bấm Ctrl+V + Enter", app.label)
+        })
     }
 
     /// Put the message into a chat of the user, and show that chat.
     fn send_to_chat(&self, handoff: &Handoff, chat: &str, title: &str) -> Result<String, Unsent> {
+        let en = handoff.cfg.language == "en";
         let fits = |message: &&String| message.encode_utf16().count() <= MAX_MESSAGE_CHARS;
-        let message = handoff.messages.iter().find(fits).ok_or_else(|| Unsent::No("lời nhắn quá dài".to_string()))?;
+        let message = handoff.messages.iter().find(fits).ok_or_else(|| {
+            Unsent::No(if en { "message is too long".to_string() } else { "lời nhắn quá dài".to_string() })
+        })?;
         let started = Instant::now();
         let sent = match handoff.target_ai {
             "chatgpt" => match self.codex() {
                 Some(codex) => codex.send(chat, message),
-                None => Err(Unsent::No("không thấy Codex trên máy".to_string())),
+                None => Err(Unsent::No(if en {
+                    "Codex not found on this machine".to_string()
+                } else {
+                    "không thấy Codex trên máy".to_string()
+                })),
             },
             _ => self.courier().send(chat, message),
         };
@@ -276,14 +344,20 @@ impl Backend {
         Ok(if handoff.target_ai == "chatgpt" {
             // Codex takes a message up only in an open chat.
             match self.opens_new_chat("chatgpt") && router::open_link(&codex_chat_link(chat)).is_ok() {
+                true if en => format!("Sent to chat {} and opened it. Codex starts in a few seconds, or after its current turn finishes.", title),
                 true => format!("Đã gửi vào chat {} và mở chat đó. Codex tự bắt đầu sau vài giây, hoặc khi làm xong lượt đang chạy.", title),
+                false if en => format!("Sent to chat {}. Codex starts when you open that chat.", title),
                 false => format!("Đã gửi vào chat {}. Codex bắt đầu khi bạn mở chat đó.", title),
             }
         } else {
             if !self.headless {
                 self.show_antigravity();
             }
-            format!("Đã gửi vào chat {} trong Antigravity.", title)
+            if en {
+                format!("Sent to chat {} in Antigravity.", title)
+            } else {
+                format!("Đã gửi vào chat {} trong Antigravity.", title)
+            }
         })
     }
 
@@ -310,29 +384,44 @@ impl Backend {
             auto_approve: Some(handoff.auto_approve),
             project_dir: handoff.project.to_string(),
             task_id: Some(handoff.task_id),
+            language: handoff.cfg.language.clone(),
         };
         self.pipeline
             .start(request, &handoff.cfg.allowed_roots(), &handoff.cfg.denied_paths)
             .map_err(|(_, reason)| reason)?;
         let tools = self.pipeline.snapshot().tools;
         let label = tools.iter().find(|t| t.id == cli).map_or(cli, |t| t.name.as_str());
-        Ok(match first_choice {
-            true => format!("Đang chạy ngầm {}...", label),
-            false => format!("Không mở được App — đã chuyển sang chạy ngầm {}.", label),
+        let en = handoff.cfg.language == "en";
+        Ok(match (first_choice, en) {
+            (true, true) => format!("Running {} in background...", label),
+            (true, false) => format!("Đang chạy ngầm {}...", label),
+            (false, true) => format!("Could not open App — switched to running {} in background.", label),
+            (false, false) => format!("Không mở được App — đã chuyển sang chạy ngầm {}.", label),
         })
     }
 
     /// Nobody received the handoff: close its task with the reasons and leave the message to paste.
     fn report_no_channel(&self, handoff: &Handoff, attempts: &[Value]) -> Result<String, ApiError> {
+        let en = handoff.cfg.language == "en";
         let reasons: Vec<String> =
             attempts.iter().map(|a| format!("{}: {}", text(a, "channel"), text(a, "reason"))).collect();
-        let note = format!("Không mở được kênh nào. {}", reasons.join("; "));
+        let note = if en {
+            format!("Could not open any channel. {}", reasons.join("; "))
+        } else {
+            format!("Không mở được kênh nào. {}", reasons.join("; "))
+        };
         self.hub.end_task(handoff.task_id, "app", Ending::Failed, &note).map_err(internal)?;
         let tried_cli = attempts.iter().any(|attempt| attempt["channel"] == "cli");
-        let tried = if tried_cli { "App hoặc CLI" } else { "App" };
-        Ok(match self.copy(handoff.prompt) {
-            Ok(()) => format!("Không mở được {} — đã chép sẵn lời nhắn vào clipboard để bạn dán thủ công.", tried),
-            Err(_) => format!("Không mở được {}. Bấm “Chép lại lời nhắn” để dán thủ công.", tried),
+        let tried = match (tried_cli, en) {
+            (true, true) => "App or CLI",
+            (true, false) => "App hoặc CLI",
+            (false, _) => "App",
+        };
+        Ok(match (self.copy(handoff.prompt), en) {
+            (Ok(()), true) => format!("Could not open {} — prompt copied to clipboard for manual paste.", tried),
+            (Ok(()), false) => format!("Không mở được {} — đã chép sẵn lời nhắn vào clipboard để bạn dán thủ công.", tried),
+            (Err(_), true) => format!("Could not open {}. Click “Copy prompt again” to paste manually.", tried),
+            (Err(_), false) => format!("Không mở được {}. Bấm “Chép lại lời nhắn” để dán thủ công.", tried),
         })
     }
 

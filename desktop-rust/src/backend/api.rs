@@ -6,16 +6,19 @@ use crate::access;
 use crate::autostart;
 use crate::connect::{self, Folders};
 use crate::env_config::{
-    canonical_clean_dir, generate_key, has_forwarding_header, strip_quotes, unique_paths, validate_app_token, EnvConfig,
+    canonical_clean_dir, generate_key, has_forwarding_header, strip_quotes, unique_paths,
+    validate_app_token, EnvConfig,
 };
 use crate::hub::{CreateTaskInput, Ending};
+use crate::messages::localize;
 use crate::pipeline::StartPipelineRequest;
 use crate::project::{folder_name, is_same_or_inside, same_project};
 use crate::router;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -24,6 +27,8 @@ use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+// One base64 image plus JSON and the project path. All other routes keep their usual limit.
+const MAX_PASTE_BODY: u64 = access::MAX_IMAGE_BYTES.div_ceil(3) * 4 + 64 * 1024;
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
 
 pub fn start_http_server(backend: Arc<Backend>) -> Result<u16, String> {
@@ -82,13 +87,13 @@ fn inject_token_into_html(html: &str, token: &str) -> String {
     format!("{}{}{}", &html[..at], script, &html[at..])
 }
 
-fn read_json_body(req: &mut Request) -> ApiResult {
+fn read_json_body(req: &mut Request, limit: u64) -> ApiResult {
     let mut buf = Vec::new();
     req.as_reader()
-        .take(MAX_BODY_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut buf)
         .map_err(|e| (400, format!("Failed to read body: {}", e)))?;
-    if buf.len() as u64 > MAX_BODY_BYTES {
+    if buf.len() as u64 > limit {
         return Err((413, "Request body too large".to_string()));
     }
     let text = String::from_utf8_lossy(&buf);
@@ -175,7 +180,7 @@ impl Backend {
                     Err((403, "Forbidden: invalid or missing X-Focus-Token or X-App-Token.".to_string())),
                 );
             }
-            let result = read_json_body(&mut req).and_then(|body| self.notify_open(&body));
+            let result = read_json_body(&mut req, MAX_BODY_BYTES).and_then(|body| self.notify_open(&body));
             return respond_json(req, result);
         }
         if path.starts_with("/api/") && !validate_app_token(header(&req, "x-app-token"), &self.app_token) {
@@ -184,19 +189,25 @@ impl Backend {
 
         match (method, path.as_str()) {
             (Method::Get, "/api/ping") => respond_json(req, Ok(json!({ "ok": true, "app": "ai-handoff-mcp-rust" }))),
-            (Method::Get, "/api/state") => respond_json(req, self.state()),
-            (Method::Get, "/api/connections") => respond_json(req, self.connections()),
+            (Method::Get, "/api/state") => respond_json(req, self.in_language(self.state())),
+            (Method::Get, "/api/connections") => respond_json(req, self.in_language(self.connections())),
             (Method::Get, "/api/hub/unassigned") => {
                 let records = self.hub.unassigned_records().map_err(internal);
-                respond_json(req, records.map(|records| json!({ "records": records })));
+                respond_json(req, self.in_language(records.map(|records| json!({ "records": records }))));
             }
             (Method::Post, path) => {
-                let result = read_json_body(&mut req).and_then(|body| self.post(path, &body));
-                respond_json(req, result);
+                let limit = if path == "/api/images/paste" { MAX_PASTE_BODY } else { MAX_BODY_BYTES };
+                let result = read_json_body(&mut req, limit).and_then(|body| self.post(path, &body));
+                respond_json(req, self.in_language(result));
             }
             (Method::Get, _) => respond_json::<Value>(req, Err((404, "Not found".to_string()))),
             _ => respond_json::<Value>(req, Err((405, "Method not allowed".to_string()))),
         }
+    }
+
+    /// The reason of a refusal, in the language of the window.
+    fn in_language<T>(&self, result: Result<T, ApiError>) -> Result<T, ApiError> {
+        result.map_err(|(status, message)| (status, localize(&self.current_language(), &message)))
     }
 
     fn post(self: &Arc<Self>, path: &str, body: &Value) -> ApiResult {
@@ -269,9 +280,24 @@ impl Backend {
             }
             "/api/hub/task/close" => self.close_task(body),
             "/api/notifications" => self.set_notifications(body),
+            "/api/language" => self.set_language(body),
             "/api/notify/ack" => {
-                self.lock().pending_open_task = None;
-                Ok(json!({ "ok": true }))
+                // Only the legacy empty request may omit the event ID.
+                let ack_id = match body.get("eventId") {
+                    None if body.as_object().is_some_and(|o| o.is_empty()) => None,
+                    value => Some(value.and_then(Value::as_u64).filter(|id| *id > 0)
+                        .ok_or_else(|| (400, "Expected a positive integer eventId".to_string()))?),
+                };
+                let mut st = self.lock();
+                let cleared = match (ack_id, &st.pending_open_task) {
+                    (Some(id), Some(pending)) => pending.event_id == id,
+                    (None, _) => st.pending_open_task.is_some(),
+                    (Some(_), None) => false,
+                };
+                if cleared {
+                    st.pending_open_task = None;
+                }
+                Ok(json!({ "ok": true, "cleared": cleared }))
             }
             "/api/hub/note" => {
                 let (_, project) = self.open_project()?;
@@ -297,7 +323,11 @@ impl Backend {
                 let (cfg, project_dir) = self.shown_project(body)?;
                 let request: StartPipelineRequest = serde_json::from_value(body.clone())
                     .map_err(|e| (400, format!("Dữ liệu pipeline không hợp lệ: {}", e)))?;
-                let request = StartPipelineRequest { project_dir, ..request };
+                let request = StartPipelineRequest {
+                    project_dir,
+                    language: cfg.language.clone(),
+                    ..request
+                };
                 let pipeline = self.pipeline.start(request, &cfg.allowed_roots(), &cfg.denied_paths)?;
                 Ok(json!({ "ok": true, "pipeline": pipeline }))
             }
@@ -305,10 +335,14 @@ impl Backend {
             "/api/pipeline/clear" => Ok(json!({ "ok": true, "pipeline": self.pipeline.clear()? })),
 
             "/api/pick-folder" => {
-                let title = match text(body, "purpose") {
-                    "extra" => "Chọn thư mục cấp thêm quyền cho AI",
-                    "denied" => "Chọn thư mục cần chặn",
-                    _ => "Chọn thư mục dự án cho AI Handoff MCP",
+                let en = self.current_language() == "en";
+                let title = match (text(body, "purpose"), en) {
+                    ("extra", true) => "Select extra folder to grant AI access",
+                    ("extra", false) => "Chọn thư mục cấp thêm quyền cho AI",
+                    ("denied", true) => "Select folder to block",
+                    ("denied", false) => "Chọn thư mục cần chặn",
+                    (_, true) => "Select project folder for AI Handoff MCP",
+                    (_, false) => "Chọn thư mục dự án cho AI Handoff MCP",
                 };
                 let (reply_tx, answer) = mpsc::channel();
                 (self.notify)(AppEvent::PickFolder { title, reply_tx });
@@ -317,11 +351,23 @@ impl Backend {
             }
             "/api/pick-images" => {
                 let cfg = self.config()?;
+                let en = cfg.language == "en";
+                let (title, filter_name) = if en {
+                    ("Select images to attach", "Images")
+                } else {
+                    ("Chọn hình ảnh đính kèm", "Hình ảnh")
+                };
                 let (reply_tx, answer) = mpsc::channel();
-                (self.notify)(AppEvent::PickImages { start_dir: valid_active_project(&cfg), reply_tx });
+                (self.notify)(AppEvent::PickImages {
+                    title,
+                    filter_name,
+                    start_dir: valid_active_project(&cfg),
+                    reply_tx,
+                });
                 let paths = answer.recv().unwrap_or_default();
                 Ok(json!({ "images": self.check_images(paths.iter().map(|p| p.to_string_lossy().to_string()))? }))
             }
+            "/api/images/paste" => self.save_pasted_image(body),
             "/api/images/check" => {
                 Ok(json!({ "images": self.check_images(list(body, "paths")?.unwrap_or_default().into_iter())? }))
             }
@@ -382,7 +428,7 @@ impl Backend {
 
         let project_context = self.scan_context(&project);
         // The folder is selected now. Whether MCP is ready is a separate question with its own answer.
-        let server_error = self.start_server().err().map(|(_, message)| message);
+        let server_error = self.start_server().err().map(|(_, message)| localize(&self.current_language(), &message));
         let running = self.running();
         Ok(json!({
             "ok": true,
@@ -402,39 +448,52 @@ impl Backend {
         let max_output = whole_number(body, "maxOutput", 1024, 1 << 30, "maxOutput phải >= 1024 bytes.")?;
         let extra_roots = list(body, "extraRoots")?;
         let denied_paths = list(body, "deniedPaths")?;
+        let requested_lang = parse_language(body)?;
         let env_file = self.env_file.to_string_lossy().to_string();
 
         // Single switches are easy to flip back; the whole form keeps a copy of the old file.
-        let backup_path = self.change_config(port.is_some(), |cfg| {
-            if let Some(paths) = denied_paths {
-                cfg.denied_paths = unique_paths([vec![env_file], paths].concat());
-            }
-            if let Some(dirs) = extra_roots {
-                cfg.extra_roots = checked_extra_roots(dirs, &cfg.extra_roots, cfg.active_project.as_deref())?;
-            }
-            for dir in cfg.allowed_roots() {
-                if access::blocked_by(&dir, &cfg.denied_paths).is_some() {
-                    return Err((400, format!("Thư mục {} vừa được cấp quyền vừa bị chặn. Hãy bỏ một trong hai.", dir)));
+        let req_notifications = flag(body, "notificationsEnabled");
+        let backup_path = self.change_config_then(
+            port.is_some(),
+            |cfg| {
+                if let Some(paths) = denied_paths {
+                    cfg.denied_paths = unique_paths([vec![env_file], paths].concat());
                 }
-            }
-            cfg.port = port.map_or(cfg.port, |n| n as u16);
-            cfg.command_timeout = timeout.unwrap_or(cfg.command_timeout);
-            cfg.max_output = max_output.unwrap_or(cfg.max_output);
-            cfg.shell_enabled = flag(body, "shellEnabled").unwrap_or(cfg.shell_enabled);
-            cfg.audit_detail = flag(body, "auditDetail").unwrap_or(cfg.audit_detail);
-            cfg.autostart_server = flag(body, "autostartServer").unwrap_or(cfg.autostart_server);
-            if let Some(enabled) = flag(body, "notificationsEnabled") {
-                cfg.notifications_enabled = enabled;
-            }
-            if let Some(order) = order(body) {
-                cfg.fallback_order = router::parse_fallback_order(Some(&order));
-            }
-            Ok(())
-        })?;
-
-        if let Some(enabled) = flag(body, "notificationsEnabled") {
-            self.notify_watcher.set_enabled(enabled);
-        }
+                if let Some(dirs) = extra_roots {
+                    cfg.extra_roots = checked_extra_roots(dirs, &cfg.extra_roots, cfg.active_project.as_deref())?;
+                }
+                for dir in cfg.allowed_roots() {
+                    if access::blocked_by(&dir, &cfg.denied_paths).is_some() {
+                        return Err((400, format!("Thư mục {} vừa được cấp quyền vừa bị chặn. Hãy bỏ một trong hai.", dir)));
+                    }
+                }
+                cfg.port = port.map_or(cfg.port, |n| n as u16);
+                cfg.command_timeout = timeout.unwrap_or(cfg.command_timeout);
+                cfg.max_output = max_output.unwrap_or(cfg.max_output);
+                cfg.shell_enabled = flag(body, "shellEnabled").unwrap_or(cfg.shell_enabled);
+                cfg.audit_detail = flag(body, "auditDetail").unwrap_or(cfg.audit_detail);
+                cfg.autostart_server = flag(body, "autostartServer").unwrap_or(cfg.autostart_server);
+                if let Some(enabled) = req_notifications {
+                    cfg.notifications_enabled = enabled;
+                }
+                if let Some(ref lang) = requested_lang {
+                    cfg.language = lang.clone();
+                }
+                if let Some(order) = order(body) {
+                    cfg.fallback_order = router::parse_fallback_order(Some(&order));
+                }
+                Ok(())
+            },
+            |cfg| {
+                if req_notifications.is_some() {
+                    self.notify_watcher.set_enabled(cfg.notifications_enabled);
+                }
+                if let Some(ref lang) = requested_lang {
+                    self.notify_watcher.set_language(lang);
+                    (self.notify)(AppEvent::LanguageChanged(lang.clone()));
+                }
+            },
+        )?;
 
         let restarted = flag(body, "restart").unwrap_or(false) && self.is_server_active();
         if restarted {
@@ -518,33 +577,135 @@ impl Backend {
         Ok(json!({ "ok": true, "url": url }))
     }
 
+    /// Materialize one image on Send. The caller cannot choose a filename or destination.
+    fn save_pasted_image(&self, body: &Value) -> ApiResult {
+        if text(body, "projectDir").is_empty() {
+            return Err((400, "Missing projectDir".into()));
+        }
+        // Fail fast on project mismatch (409) before allocating/decoding up to 10 MB of base64.
+        self.shown_project(body)?;
+        let bytes = STANDARD.decode(text(body, "data")).map_err(|_| (400, "Invalid base64".to_string()))?;
+        if bytes.len() as u64 > access::MAX_IMAGE_BYTES {
+            return Err((413, "Image exceeds 10 MB".into()));
+        }
+        let ext = access::image_extension(&bytes).ok_or_else(|| (415, "Unsupported image".to_string()))?;
+        let _gate = self.env_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, project) = self.shown_project(body)?;
+        let root = Path::new(&project);
+        let dir = root.join(access::PASTED_IMAGE_DIR);
+        let blocked = || (403, "Cannot use .ai-handoff-images in this project".to_string());
+        let io_error = |e: std::io::Error| internal(e.to_string());
+        let allowed = |p: &Path| access::blocked_by(&p.to_string_lossy(), &cfg.denied_paths).is_none();
+        if !allowed(&dir) || !same_project(&canonical_clean_dir(root), &project) {
+            return Err(blocked());
+        }
+        let created = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(io_error(e)),
+        };
+        // Refuse symlinks and junctions, even to other folders granted to the AI.
+        let resolved = fs::canonicalize(&dir).map_err(io_error)?;
+        if !same_project(&resolved.to_string_lossy(), &dir.to_string_lossy()) || !allowed(&dir) {
+            if created {
+                let _ = fs::remove_dir(&dir);
+            }
+            return Err(blocked());
+        }
+        let ignore = dir.join(".gitignore");
+        let name = format!("paste-{}.{}", &generate_key()[..16], ext);
+        let path = dir.join(&name);
+        let tmp = dir.join(format!("{}.{}.tmp", name, std::process::id()));
+        if !allowed(&ignore) || !allowed(&path) || !allowed(&tmp) {
+            if created {
+                let _ = fs::remove_dir(&dir);
+            }
+            return Err(blocked());
+        }
+        // Don't modify any existing ignore rules. Fail closed if the folder is not ours.
+        if created {
+            if let Err(e) = fs::File::create_new(&ignore).and_then(|mut f| f.write_all(b"*\n")) {
+                let _ = fs::remove_dir(&dir);
+                return Err(io_error(e));
+            }
+        } else {
+            let meta = fs::symlink_metadata(&ignore).map_err(|_| blocked())?;
+            if !meta.is_file() || meta.len() != 2 || fs::read(&ignore).map_err(io_error)? != b"*\n" {
+                return Err(blocked());
+            }
+        }
+        let written = fs::File::create_new(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .and_then(|()| crate::storage::retry_transient(|| fs::rename(&tmp, &path)));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_error(e));
+        }
+        Ok(json!({ "path": path }))
+    }
+
     /// Which picked images the AI will not be able to open. Access is never widened for them.
     pub(super) fn check_images(&self, paths: impl Iterator<Item = String>) -> Result<Vec<Value>, ApiError> {
         let cfg = self.config()?;
         let roots = cfg.allowed_roots();
         Ok(paths
-            .map(|path| json!({ "problem": access::image_problem(&path, &roots, &cfg.denied_paths), "path": path }))
+            .map(|path| {
+                json!({
+                    "problem": access::image_problem_for_lang(&path, &roots, &cfg.denied_paths, &cfg.language),
+                    "path": path
+                })
+            })
             .collect())
     }
 
     fn notify_open(&self, body: &Value) -> ApiResult {
         let task_id = parse_task_id(body, "taskId")?;
         let project_dir = text(body, "projectDir").to_string();
-        self.lock().pending_open_task = Some(PendingOpenTask { id: task_id, project_dir });
+        let mut st = self.lock();
+        st.next_notify_event_id += 1;
+        let event_id = st.next_notify_event_id;
+        st.pending_open_task = Some(PendingOpenTask { event_id, id: task_id, project_dir });
+        drop(st);
         (self.notify)(AppEvent::FocusWindow);
-        Ok(json!({ "ok": true }))
+        Ok(json!({ "ok": true, "eventId": event_id }))
     }
 
     fn set_notifications(&self, body: &Value) -> ApiResult {
         let Some(enabled) = flag(body, "enabled") else {
             return Err((400, "Thiếu trường enabled (true/false).".to_string()));
         };
-        self.change_config(false, |cfg| {
-            cfg.notifications_enabled = enabled;
-            Ok(())
-        })?;
-        self.notify_watcher.set_enabled(enabled);
+        self.change_config_then(
+            false,
+            |cfg| {
+                cfg.notifications_enabled = enabled;
+                Ok(())
+            },
+            |cfg| {
+                self.notify_watcher.set_enabled(cfg.notifications_enabled);
+            },
+        )?;
         Ok(json!({ "ok": true, "notificationsEnabled": enabled }))
+    }
+
+    fn set_language(&self, body: &Value) -> ApiResult {
+        let Some(lang) = parse_language(body)? else {
+            return Err((400, "Field \"language\" must be \"vi\" or \"en\".".to_string()));
+        };
+        self.change_config_then(
+            false,
+            |cfg| {
+                cfg.language = lang.clone();
+                Ok(())
+            },
+            |cfg| {
+                self.notify_watcher.set_language(&cfg.language);
+                (self.notify)(AppEvent::LanguageChanged(cfg.language.clone()));
+            },
+        )?;
+        Ok(json!({ "ok": true, "language": lang }))
     }
 
     fn close_task(&self, body: &Value) -> ApiResult {
@@ -699,6 +860,16 @@ fn checked_extra_roots(dirs: Vec<String>, current: &[String], project: Option<&s
     Ok(unique_paths(checked))
 }
 
+fn parse_language(body: &Value) -> Result<Option<String>, ApiError> {
+    let Some(raw) = body.get("language") else {
+        return Ok(None);
+    };
+    match raw.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) if s == "vi" || s == "en" => Ok(Some(s)),
+        _ => Err((400, "Field \"language\" must be \"vi\" or \"en\".".to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +918,16 @@ mod tests {
         assert!(checked_extra_roots(vec![path("gone")], &[], Some(&project)).is_err());
         // A folder granted earlier may be on a drive that is not connected right now.
         assert_eq!(checked_extra_roots(vec![path("gone")], &[path("gone")], None).unwrap(), vec![path("gone")]);
+    }
+
+    #[test]
+    fn parse_language_rejects_invalid_and_allows_missing() {
+        assert_eq!(parse_language(&json!({})), Ok(None));
+        assert_eq!(parse_language(&json!({ "language": "en" })), Ok(Some("en".to_string())));
+        assert_eq!(parse_language(&json!({ "language": " VI " })), Ok(Some("vi".to_string())));
+        for bad in [json!("fr"), json!(""), json!("   "), json!(123), json!(null), json!(true)] {
+            assert_eq!(parse_language(&json!({ "language": bad })).unwrap_err().0, 400, "{bad}");
+        }
     }
 
     #[test]

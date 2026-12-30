@@ -1,5 +1,7 @@
 # Hướng dẫn sử dụng AI Handoff MCP
 
+[English](./GUIDE.en.md) | **Tiếng Việt**
+
 Server và lịch sử bàn giao nằm trên máy bạn (`127.0.0.1`). App và CLI của từng AI là dịch vụ bên ngoài: lời nhắn bàn giao và nội dung AI đọc sẽ được gửi tới nhà cung cấp của AI đó.
 
 Ứng dụng xoay quanh **4 trụ cột**:
@@ -165,7 +167,7 @@ Trên cửa sổ rộng (`> 1024px`), **Tình hình dự án** nằm ở trên c
 - Bấm **`Quét lại`** bất cứ lúc nào sau khi sửa code.
 - **Lưu Checkpoint trước khi đổi AI:** chỉ cần nhắn AI đang làm:
   > **“Lưu checkpoint lại”**
-  AI sẽ gọi tool MCP `save_checkpoint` để lưu tóm tắt, các quyết định, vấn đề đang mở và bước tiếp theo (hiển thị ngay trong app và trong file `data/HANDOFF.md`).
+  AI sẽ gọi tool MCP `save_checkpoint` để lưu tóm tắt, các quyết định, vấn đề đang mở và bước tiếp theo (hiển thị ngay trong app và trong file `data/HANDOFF.md`). `save_checkpoint` cũng nhận tham số tùy chọn `taskId` để kiểm tra task thuộc đúng dự án đang mở; sau khi nâng cấp, hãy kết nối lại hoặc làm mới danh sách tool MCP trong ứng dụng AI để nhận tham số này.
 
 ### Phần 2 — Chuyển việc cho AI khác
 
@@ -195,7 +197,9 @@ Dòng chữ cạnh nút luôn cho biết bấm xong thì app làm gì và bạn 
 - Lời nhắn luôn nằm trong clipboard khi app mở app của AI, nên ô chat trống thì bấm `Ctrl+V`.
 - Máy chưa có app của AI đó thì **Chat mới** tự chuyển sang chạy CLI.
 - Thẻ **Gemini / Antigravity** mở Antigravity; nếu máy chưa cài thì mở Antigravity IDE, rồi tới app Gemini. CLI của thẻ này là `agy`, hoặc `gemini` nếu máy chưa có `agy`.
-- **`🖼 Đính kèm ảnh`**: ảnh cần nằm trong dự án hoặc thư mục đã cấp thêm quyền. App báo ngay ảnh nào AI không đọc được và không tự mở quyền cho thư mục chứa ảnh.
+- **Đính kèm ảnh** cho phép chọn file từ dự án hoặc thư mục đã cấp quyền. App báo ngay ảnh nào AI không đọc được và không tự mở rộng quyền.
+- **Dán ảnh** bằng cách sao chép ảnh hoặc chụp màn hình rồi nhấn **Ctrl+V** trong ô nhập việc. Bạn cũng có thể bấm **Dán ảnh**. Nếu Windows không cho đọc clipboard, dùng Ctrl+V. Hỗ trợ PNG, JPEG, GIF và WebP tối đa 10 MB mỗi ảnh. Bấm **×** để gỡ ảnh khỏi bản nháp.
+- Khi bấm gửi, app lưu bản sao ảnh dán vào `.ai-handoff-images/` trong dự án và gửi đường dẫn để AI đọc. Thư mục có `.gitignore` riêng. Ảnh đã lưu vẫn còn trên máy sau khi gỡ khỏi danh sách. Bạn có thể xóa file khi không cần dùng lại. Đổi dự án sẽ gỡ ảnh dán khỏi bản nháp.
 
 Mỗi lần chuyển tạo **một task**. Danh sách và bộ lọc (`Tất cả`, `Chưa có phản hồi`, `Xong`, `Lỗi`, `Đã đóng`) nằm ở cột **Việc đã gửi**:
 
@@ -228,6 +232,7 @@ Bấm **`📜 Audit Log`** ngay trên thanh trên cùng để mở ngăn kéo ri
 ## 5. Cài đặt & Bảo mật (`Cài đặt`)
 
 - **Tab `Chung`:**
+  - **Ngôn ngữ (`MCP_LANG`, `vi` / `en`, mặc định `vi`):** chọn `Tiếng Việt` hoặc `English` cho toàn bộ giao diện, thông báo Windows, khay hệ thống và lời nhắn bàn giao.
   - **Thông báo Windows khi task xong hoặc lỗi** (`MCP_NOTIFICATIONS`, mặc định bật): hiện cả khi thu gọn xuống khay hệ thống; mỗi task chỉ báo một lần và không báo lại task cũ khi mở lại app.
   - **Khởi động cùng Windows (chạy ngầm):** tắt cho tới khi bạn bật. Khi bật, app đăng ký `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AIHandoffMCP` với tham số `--minimized`. Nếu bạn dời thư mục app, hãy bật lại ở chỗ mới.
   - **Tự bật Local MCP khi mở app:** tự khởi chạy server ngay khi đã có thư mục dự án hợp lệ.
@@ -308,4 +313,4 @@ Bạn cũng có thể mở `http://127.0.0.1:8123/dashboard` rồi nhập Bearer
 3. Trong cấu hình của từng ứng dụng AI đã kết nối (mục 2), xóa mục `ai-handoff`.
 4. (Tùy chọn) Xóa khóa registry dùng cho thông báo Windows bằng PowerShell: `reg delete "HKCU\Software\Classes\AppUserModelId\Duc1011.AIHandoffMCP" /f`.
 
-Nâng cấp từ v1.0.0: xem [README](./README.md#nâng-cấp-từ-v100). Phần gửi thẳng vào chat dựa trên [Ui_Nexus_Agent](https://github.com/khangvicky/Ui_Nexus_Agent) của vuKhang (khangvicky), xem [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).
+Nâng cấp từ v1.0.0: xem [README.vi.md](./README.vi.md#nâng-cấp-từ-v100). Phần gửi thẳng vào chat dựa trên [Ui_Nexus_Agent](https://github.com/khangvicky/Ui_Nexus_Agent) của vuKhang (khangvicky), xem [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).

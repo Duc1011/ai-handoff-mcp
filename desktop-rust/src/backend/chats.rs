@@ -5,6 +5,7 @@ use super::{ApiResult, Backend};
 use crate::chats::{link_scheme, Codex};
 use crate::courier::{Courier, State};
 use crate::env_config::home_dir;
+use crate::messages::localize;
 use crate::router;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -29,13 +30,17 @@ impl Backend {
     /// Where a handoff to this AI can go, besides pasting it. `list` also asks for the chats, which starts a
     /// program.
     pub(super) fn chats(&self, body: &Value) -> ApiResult {
-        let (_, project) = self.open_project()?;
+        let (cfg, project) = self.open_project()?;
+        let en = cfg.language == "en";
         let ai = text(body, "ai");
         let list = flag(body, "list").unwrap_or(true);
         let courier = (ai == "gemini").then(|| self.courier().state());
         let listed = match ai {
             _ if !list => Ok(Vec::new()),
-            "chatgpt" => self.codex().ok_or("Không thấy Codex trên máy.".to_string()).and_then(|codex| codex.chats(&project)),
+            "chatgpt" => {
+                let missing = if en { "Codex not found on this machine." } else { "Không thấy Codex trên máy." };
+                self.codex().ok_or_else(|| missing.to_string()).and_then(|codex| codex.chats(&project))
+            }
             "gemini" if courier == Some(State::Ready) => self.courier().chats(&project),
             _ => Ok(Vec::new()),
         };
@@ -45,7 +50,7 @@ impl Backend {
             "listed": list,
             "newChat": self.opens_new_chat(ai),
             "courier": courier,
-            "problem": listed.as_ref().err(),
+            "problem": listed.as_ref().err().map(|problem| localize(&cfg.language, problem)),
             "chats": listed.as_deref().unwrap_or_default(),
         }))
     }

@@ -41,7 +41,7 @@ function makeCodeError(code, message) {
 
 /** The app's own files in the data folder. They are changed only through the hub, never as plain files. */
 const DATA_FILES = [
-  'hub.json', 'hub.json.bak', 'hub.lock', 'HANDOFF.md', 'backups', 'app-instance.json', 'server-process.json', 'courier',
+  'hub.json', 'hub.json.bak', 'hub.lock', 'HANDOFF.md', 'backups', 'app-instance.json', 'server-process.json', 'upgrade-notice.json', 'courier',
   'audit.jsonl', 'audit.1.jsonl', 'audit.2.jsonl', 'audit.3.jsonl', 'audit.lock',
 ];
 
@@ -220,9 +220,28 @@ export function createSandbox(config = {}) {
     return namesOf(folder).some((outer) => inner.some((name) => isSameOrInside(name, outer)));
   }
 
+  /** True when a `.env.backup.*` file sits inside this folder, even if `.env` itself was removed. */
+  function hasEnvBackupIn(folder) {
+    if (envBackupPrefixes.length === 0) return false;
+    const folderNames = namesOf(folder).map(normalizeForCompare);
+    for (const prefix of envBackupPrefixes) {
+      const backupDir = path.dirname(prefix);
+      const basePrefix = path.basename(prefix);
+      if (!folderNames.some((outer) => isSameOrInside(backupDir, outer))) continue;
+      try {
+        if (fs.readdirSync(backupDir).some((name) => (IS_WIN ? name.toLowerCase() : name).startsWith(basePrefix))) {
+          return true;
+        }
+      } catch {
+        // Directory does not exist or cannot be read.
+      }
+    }
+    return false;
+  }
+
   /** True when a blocked path sits below this folder: moving or deleting the folder would affect it. */
   function containsDenied(folder) {
-    return deniedPaths.some((denied) => contains(folder, denied) && fs.existsSync(denied));
+    return deniedPaths.some((denied) => contains(folder, denied) && fs.existsSync(denied)) || hasEnvBackupIn(folder);
   }
 
   /** True for a project folder itself and for every folder above one. */

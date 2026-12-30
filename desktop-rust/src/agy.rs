@@ -27,14 +27,28 @@ pub fn args(working_dir: &Path, auto_approve: bool) -> Vec<String> {
 }
 
 /// What to write to its stdin: the message as one event on one line.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn message(text: &str, auto_approve: bool) -> String {
+    message_for_lang(text, auto_approve, "vi")
+}
+
+/// What to write to its stdin in the requested language (`"vi"` or `"en"`).
+pub fn message_for_lang(text: &str, auto_approve: bool, lang: &str) -> String {
     let mut content = text.to_string();
     if !auto_approve {
-        content.push_str(
-            "\n\nLưu ý: lượt chạy này không có người duyệt quyền, và một thao tác bị từ chối sẽ làm mất câu trả lời. \
-             Đừng gọi thao tác cần duyệt, như lệnh có rủi ro, ghi file ngoài dự án hoặc công cụ MCP ghi dữ liệu. \
-             Hãy ghi việc đó vào bản tóm tắt để người dùng tự làm.",
-        );
+        if lang == "en" {
+            content.push_str(
+                "\n\nNote: this run has no interactive permission approver, and a denied action will discard the answer. \
+                 Do not call actions requiring approval, such as risky commands, writing outside the project, or MCP write tools. \
+                 List those actions in your summary for the user to perform.",
+            );
+        } else {
+            content.push_str(
+                "\n\nLưu ý: lượt chạy này không có người duyệt quyền, và một thao tác bị từ chối sẽ làm mất câu trả lời. \
+                 Đừng gọi thao tác cần duyệt, như lệnh có rủi ro, ghi file ngoài dự án hoặc công cụ MCP ghi dữ liệu. \
+                 Hãy ghi việc đó vào bản tóm tắt để người dùng tự làm.",
+            );
+        }
     }
     format!("{}\n", json!({ "event": "user", "message": { "content": content } }))
 }
@@ -136,23 +150,53 @@ impl Reply {
 
     /// What it said, and the app's own words for the problem if the run was no success. `exited` is the
     /// usual sentence about the exit code.
+    #[cfg(test)]
     pub fn outcome(&self, exit_code: Option<i32>, stderr: &str, exited: String) -> (String, Option<String>) {
+        self.outcome_for_lang(exit_code, stderr, exited, "vi")
+    }
+
+    pub fn outcome_for_lang(
+        &self,
+        exit_code: Option<i32>,
+        stderr: &str,
+        exited: String,
+        lang: &str,
+    ) -> (String, Option<String>) {
+        let en = lang == "en";
         let result = self.result.as_ref().unwrap_or(&Value::Null);
         let field = |key: &str| result[key].as_str().unwrap_or_default().trim();
         let answer = field("response");
-        let refused = refused_actions(&result["denied_actions"]);
+        let refused = refused_actions_for_lang(&result["denied_actions"], lang);
 
         // An answer counts even if agy stumbles while it shuts down.
         if matches!(field("status"), "SUCCESS" | "OK") && (exit_code == Some(0) || !answer.is_empty()) {
             return match (answer.is_empty(), refused.is_empty()) {
                 (_, true) => (answer.to_string(), None),
-                (false, false) => (format!("{}\n\n(Bị chặn vì cần bạn duyệt: {}.)", answer, refused), None),
+                (false, false) => (
+                    if en {
+                        format!("{}\n\n(Blocked pending your approval: {}.)", answer, refused)
+                    } else {
+                        format!("{}\n\n(Bị chặn vì cần bạn duyệt: {}.)", answer, refused)
+                    },
+                    None,
+                ),
                 (true, false) => (
-                    format!(
-                        "Để tự duyệt và làm tiếp, mở PowerShell ở thư mục dự án rồi chạy: agy --conversation {}",
-                        self.conversation
-                    ),
-                    Some(format!("Antigravity CLI dừng lại vì cần bạn duyệt: {}.", refused)),
+                    if en {
+                        format!(
+                            "To approve and continue, open PowerShell in the project folder and run: agy --conversation {}",
+                            self.conversation
+                        )
+                    } else {
+                        format!(
+                            "Để tự duyệt và làm tiếp, mở PowerShell ở thư mục dự án rồi chạy: agy --conversation {}",
+                            self.conversation
+                        )
+                    },
+                    Some(if en {
+                        format!("Antigravity CLI stopped because your approval is required: {}.", refused)
+                    } else {
+                        format!("Antigravity CLI dừng lại vì cần bạn duyệt: {}.", refused)
+                    }),
                 ),
             };
         }
@@ -160,16 +204,48 @@ impl Reply {
         let said = [field("error"), stderr.trim(), self.other.trim()].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
         let clues = said.to_lowercase();
         if self.result.is_none() && clues.contains("not defined") {
-            let advice = "Mở PowerShell, chạy `agy update`, rồi thử lại.";
-            return (advice.to_string(), Some("Antigravity CLI trên máy quá cũ.".to_string()));
+            let advice = if en {
+                "Open PowerShell, run `agy update`, then try again."
+            } else {
+                "Mở PowerShell, chạy `agy update`, rồi thử lại."
+            };
+            let problem = if en {
+                "Antigravity CLI on this machine is too old."
+            } else {
+                "Antigravity CLI trên máy quá cũ."
+            };
+            return (advice.to_string(), Some(problem.to_string()));
         }
         if ["authentication", "sign in", "signed out", "not logged in"].iter().any(|clue| clues.contains(clue)) {
-            let advice = "Mở PowerShell, chạy `agy login` để đăng nhập Google, rồi thử lại.";
-            return (advice.to_string(), Some("Antigravity CLI chưa đăng nhập.".to_string()));
+            let advice = if en {
+                "Open PowerShell, run `agy login` to sign in to Google, then try again."
+            } else {
+                "Mở PowerShell, chạy `agy login` để đăng nhập Google, rồi thử lại."
+            };
+            let problem = if en {
+                "Antigravity CLI is not signed in."
+            } else {
+                "Antigravity CLI chưa đăng nhập."
+            };
+            return (advice.to_string(), Some(problem.to_string()));
         }
         let problem = match exit_code {
-            Some(0) if self.result.is_none() => "Antigravity CLI kết thúc mà không trả lời.".to_string(),
-            Some(0) => "Antigravity CLI không làm xong.".to_string(),
+            Some(0) if self.result.is_none() => {
+                if en {
+                    "Antigravity CLI exited without a reply."
+                } else {
+                    "Antigravity CLI kết thúc mà không trả lời."
+                }
+                .to_string()
+            }
+            Some(0) => {
+                if en {
+                    "Antigravity CLI did not finish."
+                } else {
+                    "Antigravity CLI không làm xong."
+                }
+                .to_string()
+            }
             _ => exited,
         };
         (said.to_string(), Some(problem))
@@ -189,10 +265,11 @@ fn main_parameter(parameters: &Value) -> Option<String> {
 }
 
 /// "RunCommand, WriteToFile"
-fn refused_actions(actions: &Value) -> String {
+fn refused_actions_for_lang(actions: &Value, lang: &str) -> String {
+    let fallback = if lang == "en" { "an action" } else { "một thao tác" };
     let mut names: Vec<&str> = Vec::new();
     for action in actions.as_array().into_iter().flatten() {
-        let name = action["display_name"].as_str().or_else(|| action["action"].as_str()).unwrap_or("một thao tác");
+        let name = action["display_name"].as_str().or_else(|| action["action"].as_str()).unwrap_or(fallback);
         if !names.contains(&name) {
             names.push(name);
         }
@@ -308,5 +385,43 @@ mod tests {
         for folder in ["/u/AppData/Local/agy/bin", "/u/WinGet/Packages/Google.AntigravityCLI_x", "/usr/bin"] {
             assert!(!is_editor_folder(Path::new(folder)), "{folder}");
         }
+    }
+
+    #[test]
+    fn message_for_lang_localizes_non_auto_approve_warning() {
+        let en: Value = serde_json::from_str(&message_for_lang("Hello", false, "en")).unwrap();
+        let en_text = en["message"]["content"].as_str().unwrap();
+        assert!(en_text.starts_with("Hello"));
+        assert!(en_text.contains("Note: this run has no interactive permission approver"));
+        assert!(!en_text.contains("Lưu ý:"));
+
+        let en_auto: Value = serde_json::from_str(&message_for_lang("Hello", true, "en")).unwrap();
+        assert_eq!(en_auto["message"]["content"].as_str().unwrap(), "Hello");
+    }
+
+    #[test]
+    fn outcome_for_lang_en_localizes_refusal_and_failure_messages() {
+        let refused = r#""denied_actions":[{"action":"command","display_name":"RunCommand"},{"action":"mcp"}]"#;
+        let (reply, _) = hear(&[&result(&format!(r#""status":"SUCCESS","response":"",{}"#, refused))]);
+        let (advice, problem) = reply.outcome_for_lang(Some(0), "", "Step 1/1 (agy) exited with code 1.".to_string(), "en");
+        assert_eq!(problem.unwrap(), "Antigravity CLI stopped because your approval is required: RunCommand, mcp.");
+        assert!(advice.contains("To approve and continue") && advice.ends_with("agy --conversation c-1"), "{advice}");
+        assert!(!advice.contains("Để tự duyệt"));
+
+        let (reply, _) = hear(&[&result(&format!(r#""status":"SUCCESS","response":"Done.",{}"#, refused))]);
+        let (answer, problem) = reply.outcome_for_lang(Some(0), "", "Step 1/1 (agy) exited with code 1.".to_string(), "en");
+        assert_eq!(problem, None);
+        assert!(answer.contains("(Blocked pending your approval: RunCommand, mcp.)"), "{answer}");
+
+        let (advice, problem) = hear(&[]).0.outcome_for_lang(Some(2), "flag provided but not defined: -input-format", "exited".to_string(), "en");
+        assert_eq!(problem.unwrap(), "Antigravity CLI on this machine is too old.");
+        assert!(advice.contains("agy update") && !advice.contains("Mở PowerShell"));
+
+        let (advice, problem) = hear(&[]).0.outcome_for_lang(Some(1), "error: authentication required", "exited".to_string(), "en");
+        assert_eq!(problem.unwrap(), "Antigravity CLI is not signed in.");
+        assert!(advice.contains("agy login") && !advice.contains("đăng nhập"));
+
+        let (_, problem) = hear(&[]).0.outcome_for_lang(Some(0), "", "exited".to_string(), "en");
+        assert_eq!(problem.unwrap(), "Antigravity CLI exited without a reply.");
     }
 }

@@ -309,7 +309,12 @@ function runAgentApi([program, ...args]) {
       clearTimeout(timer);
       resolve(answer);
     };
-    const child = spawn(program, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let child;
+    try {
+      child = spawn(program, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      return end({ ok: false, reason: err.message });
+    }
     timer = setTimeout(() => {
       child.kill();
       end({ ok: false, unsure: true, reason: 'Antigravity không trả lời.' });
@@ -330,10 +335,12 @@ function runAgentApi([program, ...args]) {
  */
 export function readAnswer(code, { stdout, stderr }) {
   const { response, error } = answerIn(stdout) ?? {};
-  if (response) return code === 0 ? { ok: true } : { ok: false, unsure: true, reason: `agentapi kết thúc với mã ${code}.` };
+  if (response && !error) return code === 0 ? { ok: true } : { ok: false, unsure: true, reason: `agentapi kết thúc với mã ${code}.` };
   const plain = stderr.trim() || stdout.trim();
   const said = typeof error === 'string' ? error : error ? error.message ?? JSON.stringify(error) : plain;
   const reason = firstLine(said).slice(0, 300);
+  // Conflicting evidence: a retry or a fallback channel could deliver the message twice.
+  if (response && error) return { ok: false, unsure: true, reason: reason || 'Phản hồi agentapi mâu thuẫn.' };
   if (error || code !== 0 || /^error\b/i.test(plain)) return { ok: false, reason: reason || `agentapi kết thúc với mã ${code}.` };
   return { ok: false, unsure: true, reason: reason ? `agentapi chỉ báo: ${reason}` : 'Antigravity không xác nhận.' };
 }

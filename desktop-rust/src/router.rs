@@ -340,6 +340,13 @@ pub fn parse_request_order(raw: Option<&str>, default_order: &[String]) -> Vec<S
 }
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use crate::process::kill_and_reap;
+    use std::io::Read;
+    use std::sync::mpsc::channel;
+    use std::thread;
+    use std::time::Instant;
+
+    const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(8);
     let ps_cmd = "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); \
                   Set-Clipboard -Value ([Console]::In.ReadToEnd())";
     let mut cmd = Command::new("powershell.exe");
@@ -360,19 +367,48 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Không thể khởi chạy PowerShell clipboard: {}", e))?;
 
+    let (write_tx, write_rx) = channel();
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("Không thể ghi dữ liệu clipboard: {}", e))?;
-        let _ = stdin.flush();
+        let payload = text.as_bytes().to_vec();
+        thread::spawn(move || {
+            let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+            let _ = write_tx.send(res);
+        });
+    } else {
+        let _ = write_tx.send(Ok(()));
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Lỗi chờ PowerShell clipboard: {}", e))?;
+    let (err_tx, err_rx) = channel();
+    if let Some(mut stderr) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            let _ = err_tx.send(buf);
+        });
+    }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+            Ok(None) => {
+                kill_and_reap(&mut child);
+                return Err("Set-Clipboard quá thời gian chờ.".to_string());
+            }
+            Err(e) => {
+                kill_and_reap(&mut child);
+                return Err(format!("Lỗi chờ PowerShell clipboard: {}", e));
+            }
+        }
+    };
+
+    if let Ok(Err(e)) = write_rx.recv_timeout(Duration::from_millis(200)) {
+        return Err(format!("Không thể ghi dữ liệu clipboard: {}", e));
+    }
+    if !status.success() {
+        let err_bytes = err_rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
         return Err(format!("Set-Clipboard thất bại: {}", stderr));
     }
     Ok(())

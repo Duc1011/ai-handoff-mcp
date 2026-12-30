@@ -1,11 +1,12 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import { compareActiveTasks, TASK_STATUSES } from './hub-store.mjs';
 import { cleanProjectDir, isSameOrInside } from './project-scope.mjs';
 
 const PRIORITY = z.enum(['low', 'normal', 'high', 'urgent']);
 const TASK_ID = z
-  .union([z.number().int().min(1), z.string().min(1)])
+  .union([z.number().int().min(1), z.string().trim().min(1)])
   .describe('Task ID (e.g. 1, "1", or "task-1")');
 const STATUS_FILTER = z.enum(['active', ...TASK_STATUSES, 'all']);
 /** A new object each time: a schema used twice in one tool is written as "$ref", which not every AI app resolves. */
@@ -16,11 +17,27 @@ const PROJECT_DIR = z
   .describe('Full path of the project folder. Defaults to the project open in the desktop app.');
 
 /** The folder itself: links and Windows short names ("NGUYEN~1") resolved, as the desktop app stores it. */
-function realDir(dir) {
-  try {
-    return cleanProjectDir(fs.realpathSync.native(dir));
-  } catch {
-    return cleanProjectDir(dir); // It does not exist here; compare it as written.
+function realDir(dir, allowMissing = false) {
+  let current = path.resolve(dir);
+  const tail = [];
+  for (;;) {
+    try {
+      const base = fs.realpathSync.native(current);
+      if (!fs.statSync(base).isDirectory()) return null;
+      return cleanProjectDir(path.join(base, ...tail.reverse()));
+    } catch (err) {
+      if (!allowMissing || err.code !== 'ENOENT') return null;
+      // Only append genuinely absent components. Never treat a broken link as a new folder.
+      try {
+        if (fs.lstatSync(current, { throwIfNoEntry: false })) return null;
+      } catch {
+        return null;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return null;
+      tail.push(path.basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -31,18 +48,24 @@ function realDir(dir) {
 export function resolveProject(requested, { activeProject, allowedRoots }) {
   const wanted = cleanProjectDir(requested);
   if (!wanted) {
-    if (activeProject) return activeProject;
-    if (allowedRoots.length === 1) return realDir(allowedRoots[0]);
+    if (activeProject && realDir(activeProject)) return activeProject;
+    if (!activeProject && allowedRoots.length === 1) {
+      const root = realDir(allowedRoots[0]);
+      if (root) return root;
+    }
     throw Object.assign(new Error('No project is open. Pass projectDir with the full path of the project folder.'), {
       code: 'PROJECT_REQUIRED',
     });
   }
 
-  const real = realDir(wanted);
+  const real = realDir(wanted, true);
+  // Compare physical folders only. Keep the configured spelling as the desktop history key.
   // Vietnamese folder names can arrive composed or decomposed; both mean the same folder.
-  const inside = (child, parent) =>
-    isSameOrInside(child, parent) || isSameOrInside(child.normalize('NFC'), parent.normalize('NFC'));
-  const reachable = (root) => inside(wanted, root) || inside(real, root) || inside(real, realDir(root));
+  const reachable = (root) => {
+    const rootReal = realDir(root);
+    if (!real || !rootReal) return false;
+    return isSameOrInside(real, rootReal) || isSameOrInside(real.normalize('NFC'), rootReal.normalize('NFC'));
+  };
 
   if (activeProject && reachable(activeProject)) return activeProject;
   if (allowedRoots.some(reachable)) return real;
@@ -229,10 +252,11 @@ export function registerHubTools(server, { hubStore, audit, config }) {
 
   hubTool(
     'save_checkpoint',
-    'Save a compact handoff checkpoint from the current AI. Call this tool whenever the user says "Lưu checkpoint lại" (save checkpoint) or right before switching to another AI so the next AI immediately knows what was done, key decisions, modified files, open issues, and next focus.',
+    'Save a compact handoff checkpoint from the current AI. Always pass the original projectDir explicitly; if you get PROJECT_NOT_OPEN or TASK_OTHER_PROJECT, stop without retrying into another project. Call this tool whenever the user says "Lưu checkpoint lại" (save checkpoint) or right before switching to another AI.',
     {
       ai: z.string().min(1).describe('Current AI name saving the checkpoint (e.g. claude, chatgpt, gemini)'),
-      summary: z.string().min(1).describe('Concise summary of current state and progress'),
+      taskId: TASK_ID.optional().describe('Optional handoff task ID; verifies the task belongs to projectDir before saving the checkpoint.'),
+      summary: z.string().min(1).describe('Concise summary of current state and progress. Prefer 2-4 short bullet lines starting with "- " instead of one long paragraph.'),
       decisions: textList().describe('Key technical decisions made'),
       modifiedFiles: textList().describe('Files created or modified'),
       openIssues: textList().describe('Known bugs, blockers, or unresolved issues'),

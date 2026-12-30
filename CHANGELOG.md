@@ -2,6 +2,28 @@
 
 All notable changes to **AI Handoff MCP** are documented in this file.
 
+## [1.2.1] - 2026-12-30
+
+### Fixed
+- Hub tools check the real location of a requested folder against resolved project roots, including when a child folder does not exist yet.
+- Restoring unreadable history at startup no longer replays old task notifications. Invalid notification IDs are rejected without dismissing a newer notification.
+- With English selected, refusals, server start problems, delivery reasons and app labels are shown in English too. Log lines and saved history keep the language they were written in.
+- Images leave the request box once they were sent, so they no longer travel with the next task. They stay when sending failed or is uncertain.
+- Contradictory Antigravity delivery replies are marked uncertain to avoid duplicate sends. The courier reports synchronous launch failures to the caller.
+
+### Added
+- **Paste image** supports Ctrl+V, thumbnails and removal before sending. Pasted images are saved on Send in the project's Git-ignored `.ai-handoff-images/` folder for the existing image handoff flow.
+- **Bilingual support (`vi` / `en`)**: new **Language / Ngôn ngữ** selector in **Settings → General** (`MCP_LANG=vi|en`, default `vi`). Persisted in `.env` via `POST /api/language` (and `/api/config`), immediately translating:
+  - the desktop UI (`desktop-rust/ui/index.html`) using an inline zero-CDN dictionary;
+  - Windows toast notification titles (`"{ai} finished task #{id}"` / `"{ai} failed on task #{id}"`);
+  - the system tray menu (`Open window`, `Start/Stop Local MCP`, `Quit`);
+  - generated handoff prompts and `last_commit` labels (`Files in latest commit`).
+- **English GitHub documentation**: `README.md` is now a concise, scannable English landing page with `README.vi.md` and `GUIDE.en.md` linked alongside `HUONG-DAN.md`, and both added to release packaging in `scripts/build-release.ps1`.
+
+### Changed
+- **Checkpoint summary readability**: renders summaries as clean bullet points (up to 3 full items by default, with measured overflow detection for long wrapped items), highlights filenames/versions/short commits as inline code chips, shortens 32–64 char hex hashes (full hash on hover), and turns both `+ N ý khác — bấm Xem thêm` and `+ N file khác — bấm Xem thêm` into clickable expand buttons. Updated the `save_checkpoint` tool hint to encourage short bullet lines.
+- **Cross-project checkpoint protection (`taskId`)**: `save_checkpoint` now accepts an optional `taskId` parameter (validated for non-empty/non-whitespace IDs) and verifies the task belongs to `projectDir` before writing, preventing a checkpoint from landing in another project if the user switched projects mid-task. After upgrading, reconnect or refresh the MCP tool list in your AI app so it picks up the new `taskId` parameter.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added

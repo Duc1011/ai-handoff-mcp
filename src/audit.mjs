@@ -66,11 +66,25 @@ export function createAuditLogger(dataDir, { detail = () => false, maxBytes = DE
   fs.mkdirSync(dir, { recursive: true });
 
   function rotateIfLarge() {
-    if (fs.statSync(logPath).size <= maxBytes) return;
+    let size;
+    try {
+      size = fs.statSync(logPath).size;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw err;
+    }
+    if (size <= maxBytes) return;
     withFileLock(
       path.join(dir, 'audit.lock'),
       () => {
-        if (fs.statSync(logPath).size <= maxBytes) return; // Another process rotated it first.
+        let lockedSize;
+        try {
+          lockedSize = fs.statSync(logPath).size;
+        } catch (err) {
+          if (err?.code === 'ENOENT') return; // Another process rotated it first.
+          throw err;
+        }
+        if (lockedSize <= maxBytes) return; // Another process rotated it first.
         for (let n = ARCHIVES; n >= 1; n -= 1) {
           const from = n === 1 ? logPath : archive(n - 1);
           if (fs.existsSync(from)) fs.renameSync(from, archive(n));

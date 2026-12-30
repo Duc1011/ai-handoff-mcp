@@ -47,6 +47,7 @@ struct WatcherInner {
     last_mtime: Option<SystemTime>,
     last_len: Option<u64>,
     enabled: bool,
+    language: String,
 }
 
 #[derive(Clone)]
@@ -102,6 +103,7 @@ impl TaskNotifyWatcher {
                 last_mtime: None,
                 last_len: None,
                 enabled,
+                language: "vi".to_string(),
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             headless,
@@ -128,8 +130,8 @@ impl TaskNotifyWatcher {
             }
             inner.last_mtime = meta_sig.0;
             inner.last_len = meta_sig.1;
+            inner.seen_terminal_initialized = true;
         }
-        inner.seen_terminal_initialized = true;
     }
 
     /// Mark a task ID as suppressed (e.g. after it has been closed by the user) so it will never notify.
@@ -139,6 +141,15 @@ impl TaskNotifyWatcher {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.lock().enabled = enabled;
+    }
+
+    pub fn set_language(&self, lang: &str) {
+        self.lock().language = crate::env_config::normalize_language(Some(lang));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn language(&self) -> String {
+        self.lock().language.clone()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -234,7 +245,7 @@ impl TaskNotifyWatcher {
 
         {
             let inner = self.lock();
-            if inner.seen_terminal_initialized && inner.last_mtime == mtime && inner.last_len == len {
+            if inner.last_mtime == mtime && inner.last_len == len {
                 return Vec::new();
             }
         }
@@ -277,7 +288,7 @@ impl TaskNotifyWatcher {
                 if task.status == "cancelled" || !inner.enabled {
                     continue;
                 }
-                if let Some(event) = build_notify_event(task) {
+                if let Some(event) = build_notify_event(task, &inner.language) {
                     out.push(event);
                 }
             }
@@ -364,12 +375,20 @@ fn summarize_body(task: &Task) -> String {
     }
 }
 
-fn build_notify_event(task: &Task) -> Option<NotifyEvent> {
+fn build_notify_event(task: &Task, lang: &str) -> Option<NotifyEvent> {
     let ai = ai_display_name(&task.completed_by, &task.to_ai);
-    let title = match task.status.as_str() {
-        "done" => format!("{} đã xong task #{}", ai, task.id),
-        "failed" => format!("{} gặp lỗi ở task #{}", ai, task.id),
-        _ => return None,
+    let title = if lang == "en" {
+        match task.status.as_str() {
+            "done" => format!("{} finished task #{}", ai, task.id),
+            "failed" => format!("{} failed on task #{}", ai, task.id),
+            _ => return None,
+        }
+    } else {
+        match task.status.as_str() {
+            "done" => format!("{} đã xong task #{}", ai, task.id),
+            "failed" => format!("{} gặp lỗi ở task #{}", ai, task.id),
+            _ => return None,
+        }
     };
     Some(NotifyEvent {
         task_id: task.id,
@@ -727,9 +746,61 @@ mod tests {
             result_summary: long,
             ..Task::default()
         };
-        let ev = build_notify_event(&task).unwrap();
+        let ev = build_notify_event(&task, "vi").unwrap();
         assert_eq!(ev.body.chars().count(), BODY_MAX_CHARS);
         assert!(ev.body.ends_with('…'));
+    }
+
+    #[test]
+    fn english_notify_titles_are_formatted_cleanly() {
+        let done_task = Task {
+            id: 12,
+            status: "done".to_string(),
+            completed_by: "chatgpt".to_string(),
+            result_summary: "Finished review".to_string(),
+            ..Task::default()
+        };
+        let done_ev = build_notify_event(&done_task, "en").unwrap();
+        assert_eq!(done_ev.title, "Codex finished task #12");
+        assert_eq!(done_ev.body, "Finished review");
+
+        let failed_task = Task {
+            id: 13,
+            status: "failed".to_string(),
+            to_ai: "claude".to_string(),
+            title: "Run tests".to_string(),
+            ..Task::default()
+        };
+        let failed_ev = build_notify_event(&failed_task, "en").unwrap();
+        assert_eq!(failed_ev.title, "Claude failed on task #13");
+
+        let watcher = TaskNotifyWatcher::new(true, true);
+        watcher.set_language("EN-us");
+        assert_eq!(watcher.language(), "en");
+    }
+
+    #[test]
+    fn damaged_startup_seeds_first_recovered_history_before_notifying() {
+        let dir = TempDir::new("notify_restore");
+        let hub = HubStore::new(dir.path());
+        let done = make_task(&hub, "Old done", "codex");
+        let failed = make_task(&hub, "Old failed", "gemini");
+        let pending = make_task(&hub, "Still active", "claude");
+        hub.complete_task(done.id, "codex", "old").unwrap();
+        hub.end_task(failed.id, "gemini", Ending::Failed, "old error").unwrap();
+        let path = hub.hub_json_path();
+        fs::copy(path, dir.join("hub.json.bak")).unwrap();
+        fs::write(path, "{broken").unwrap();
+        let watcher = TaskNotifyWatcher::new(true, true);
+        watcher.seed_from_hub(&hub);
+        assert!(bump_mtime_and_check_no_toast(&watcher, &hub).is_empty());
+        hub.restore_last_good().unwrap();
+        assert!(bump_mtime_and_check_no_toast(&watcher, &hub).is_empty());
+        hub.complete_task(pending.id, "claude", "new").unwrap();
+        let events = bump_mtime_and_check_no_toast(&watcher, &hub);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].task_id, pending.id);
+        assert!(bump_mtime_and_check_no_toast(&watcher, &hub).is_empty());
     }
 
     #[test]
